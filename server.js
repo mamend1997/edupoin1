@@ -696,6 +696,11 @@ const get = (p, fn, opt) => routes.push({ method: 'GET', p, fn, opt: opt || {} }
 const post = (p, fn, opt) => routes.push({ method: 'POST', p, fn, opt: opt || {} });
 const del = (p, fn, opt) => routes.push({ method: 'DELETE', p, fn, opt: opt || {} });
 const assistantRate = new Map();
+const sqliteMigrationUpload = require('./scripts/sqlite-migration-upload').createMigrationUpload({
+  token: process.env.MIGRATION_UPLOAD_TOKEN,
+  databaseUrl: process.env.DATABASE_URL
+});
+post('/api/internal/sqlite-migration/upload', (req, res, query) => sqliteMigrationUpload.handle(req, res, query), { saas: true });
 
 async function requestAssistantProvider(provider, messages, maxTokens = 700) {
   const baseUrl = String(provider.baseUrl || '').replace(/\/+$/, '');

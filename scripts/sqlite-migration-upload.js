@@ -1,0 +1,168 @@
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const ALLOWED_FILES = new Set(['saas.sqlite', 'tata-tertib.sqlite']);
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SESSION_MS = 30 * 60 * 1000;
+const TOKEN_HEADER = 'x-migration-token';
+
+function json(res, status, body) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(body));
+}
+
+function matchesToken(expected, actual) {
+  if (!expected || typeof actual !== 'string') return false;
+  const left = Buffer.from(expected);
+  const right = Buffer.from(actual);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+async function readUpload(req, expectedBytes) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_FILE_BYTES) {
+      const error = new Error('Berkas terlalu besar.');
+      error.status = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  if (size !== expectedBytes) {
+    const error = new Error('Ukuran berkas tidak sesuai Content-Length.');
+    error.status = 400;
+    throw error;
+  }
+  return Buffer.concat(chunks, size);
+}
+
+function createMigrationUpload({
+  token = '',
+  databaseUrl = '',
+  baseDir = os.tmpdir(),
+  dryRun,
+  migrate
+} = {}) {
+  const configuredToken = String(token || '');
+  if (configuredToken && configuredToken.length < 32) {
+    throw new Error('MIGRATION_UPLOAD_TOKEN harus berisi minimal 32 karakter.');
+  }
+  if (configuredToken && !databaseUrl) {
+    throw new Error('MIGRATION_UPLOAD_TOKEN memerlukan DATABASE_URL.');
+  }
+
+  const enabled = Boolean(configuredToken && databaseUrl);
+  const expiresAt = Date.now() + MAX_SESSION_MS;
+  const workspace = enabled
+    ? fs.mkdtempSync(path.join(baseDir, 'stt-sqlite-migration-'))
+    : '';
+  const dataDir = workspace ? path.join(workspace, 'data') : '';
+  if (dataDir) fs.mkdirSync(dataDir);
+
+  let busy = false;
+  let consumed = false;
+  const received = new Set();
+  let cleanupTimer;
+  const cleanup = () => {
+    if (consumed) return;
+    consumed = true;
+    if (cleanupTimer) clearTimeout(cleanupTimer);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  };
+  if (enabled) {
+    cleanupTimer = setTimeout(cleanup, MAX_SESSION_MS);
+    cleanupTimer.unref();
+  }
+
+  async function handle(req, res, query) {
+    if (!enabled) return json(res, 404, { ok: false, error: 'Endpoint tidak ditemukan.' });
+    if (consumed) return json(res, 410, { ok: false, error: 'Akses migrasi sudah digunakan.' });
+    if (Date.now() >= expiresAt) {
+      cleanup();
+      return json(res, 410, { ok: false, error: 'Sesi migrasi sudah kedaluwarsa.' });
+    }
+    if (!matchesToken(configuredToken, req.headers[TOKEN_HEADER])) {
+      return json(res, 401, { ok: false, error: 'Token migrasi tidak valid.' });
+    }
+    if (busy) return json(res, 409, { ok: false, error: 'Migrasi sedang berjalan.' });
+
+    const file = String(query && query.file || '');
+    if (!ALLOWED_FILES.has(file)) {
+      return json(res, 400, { ok: false, error: 'Nama berkas tidak diizinkan.' });
+    }
+    if (received.has(file)) {
+      return json(res, 409, { ok: false, error: 'Berkas tersebut sudah diterima.' });
+    }
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/octet-stream')) {
+      return json(res, 415, { ok: false, error: 'Gunakan Content-Type application/octet-stream.' });
+    }
+    const contentLength = Number(req.headers['content-length']);
+    if (!Number.isSafeInteger(contentLength) || contentLength < 1 || contentLength > MAX_FILE_BYTES) {
+      return json(res, 413, { ok: false, error: 'Content-Length tidak valid atau terlalu besar.' });
+    }
+
+    busy = true;
+    try {
+      const bytes = await readUpload(req, contentLength);
+      const target = path.join(dataDir, file);
+      const partial = `${target}.part`;
+      await fs.promises.writeFile(partial, bytes, { flag: 'w' });
+
+      const Database = require('better-sqlite3');
+      const sourceDb = new Database(partial, { readonly: true, fileMustExist: true });
+      try {
+        const integrity = sourceDb.pragma('integrity_check');
+        if (integrity.length !== 1 || integrity[0].integrity_check !== 'ok') {
+          throw new Error(`Integritas SQLite gagal: ${file}.`);
+        }
+      } finally {
+        sourceDb.close();
+      }
+      await fs.promises.rename(partial, target);
+      received.add(file);
+
+      if (received.size < ALLOWED_FILES.size) {
+        return json(res, 202, { ok: true, received: file, waiting_for: [...ALLOWED_FILES].filter(name => !received.has(name)) });
+      }
+
+      const migration = require('./migrate-sqlite-to-postgres');
+      const runDryRun = dryRun || migration.dryRun;
+      const runMigration = migrate || migration.migrate;
+      const plan = { appDir: workspace, dataDir };
+      try {
+        const source = await runDryRun(plan);
+        const result = await runMigration({ ...plan, databaseUrl });
+        cleanup();
+        return json(res, 200, { ok: true, ...result, dry_run: source });
+      } catch (error) {
+        cleanup();
+        const conflict = /Schema target sudah ada|Tabel target sudah ada/.test(error.message);
+        console.error('[sqlite-migration-upload] import gagal:', error.message);
+        return json(res, conflict ? 409 : 422, {
+          ok: false,
+          error: conflict
+            ? 'Target PostgreSQL sudah berisi objek yang bertabrakan; transaksi dibatalkan.'
+            : 'Dry-run atau impor gagal; detail tersedia di log service.'
+        });
+      }
+    } catch (error) {
+      try { fs.rmSync(path.join(dataDir, `${file}.part`), { force: true }); } catch (_) {}
+      console.error('[sqlite-migration-upload] unggah gagal:', error.message);
+      return json(res, error.status || 422, { ok: false, error: error.status ? error.message : 'Berkas SQLite tidak valid.' });
+    } finally {
+      if (!consumed) busy = false;
+    }
+  }
+
+  return { enabled, handle, workspace };
+}
+
+module.exports = { createMigrationUpload, MAX_FILE_BYTES };
