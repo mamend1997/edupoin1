@@ -9,17 +9,21 @@
   "scripts": {
     "build": "vite build",
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "migrate:postgres": "node scripts/migrate-sqlite-to-postgres.js",
+    "generate:postgres:schema": "node scripts/generate-postgres-schema.js",
+    "test:migrate:postgres": "node --test dev-tests/sqlite-postgres-migrate.js dev-tests/postgres-db.js dev-tests/postgres-sql.js dev-tests/postgres-integration.mjs dev-tests/postgres-feedback.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
     "lucide-react": "^0.454.0",
+    "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "sqlite3": "^6.0.1"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.4.49",

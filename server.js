@@ -15,6 +15,25 @@ const saas = require('./saas');
 const telegramBackup = require('./telegram-backup');
 const assistantHelp = require('./assistant');
 const { db } = dbm;
+const postgres = process.env.DATABASE_URL
+  ? require('./postgres-db').createPostgresDatabase(new (require('pg').Pool)({
+    connectionString: process.env.DATABASE_URL,
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000
+  }))
+  : null;
+if (process.env.POSTGRES_FEEDBACK === '1' && !postgres) {
+  throw new Error('POSTGRES_FEEDBACK=1 memerlukan DATABASE_URL.');
+}
+const postgresFeedback = process.env.POSTGRES_FEEDBACK === '1'
+  ? require('./postgres-feedback').createFeedbackService(postgres, dbm.now)
+  : null;
+const feedbackSchemaOf = req => {
+  const tenant = req.__tenant || (contextOf(req) || {}).tenant || saas.tenantUtama();
+  if (!tenant) throw new Error('Tenant untuk layanan masukan tidak ditemukan.');
+  return postgres.schemaForTenantId(tenant.id);
+};
 
 const PORT = Number(process.env.PORT || 3000);
 const DIST = path.join(__dirname, 'dist');
@@ -832,6 +851,7 @@ require('./saas-routes')({
   get, post, del, json, fail, readBody, readRaw, guard, guardTenant, guardSuper, contextOf,
   ipOf, lib, saas, dbm, path, fs, appBaseUrl, createSession, createSuperSession
 });
+require('./postgres-service')({ get, json, fail, guardSuper, postgres });
 
 /* ---------- publik ---------- */
 get('/api/public/config', (req, res, q) => {
@@ -1295,7 +1315,7 @@ get('/api/siswa-options', (req, res, q) => {
 });
 
 /* ---------- dashboard ---------- */
-get('/api/dashboard', (req, res, q) => {
+get('/api/dashboard', async (req, res, q) => {
   const user = guard(req, res, 'dashboard', 'view'); if (!user) return;
   const f = filters(q);
   const rows = dbm.siswaRows({ taId: f.taId, semester: f.semester, user });
@@ -1362,6 +1382,11 @@ get('/api/dashboard', (req, res, q) => {
     sanksiRekap[key] = (sanksiRekap[key] || 0) + 1;
   }
   const tindakStats = dbm.tindakLanjutStats();
+  const feedbackStats = dbm.can(user, 'feedback_admin', 'view')
+    ? (postgresFeedback
+      ? await postgresFeedback.stats(feedbackSchemaOf(req))
+      : dbm.feedbackStats())
+    : null;
   json(res, 200, {
     ok: true, filters: f,
     kpi: {
@@ -1383,7 +1408,7 @@ get('/api/dashboard', (req, res, q) => {
     riwayat: dbm.riwayatAktivitas({ taId: f.taId, user, limit: 150 }),
     /* permintaan tukar jadwal mengajar yang menunggu jawaban guru ini */
     tukar_masuk: dbm.tukarMasuk(user.id),
-    feedback_baru: dbm.can(user, 'feedback_admin', 'view') ? dbm.feedbackStats().baru : 0,
+    feedback_baru: feedbackStats ? feedbackStats.baru : 0,
     wa: { cooldown_jam: dbm.waConfig().cooldownJam, gateway_aktif: dbm.waConfig().aktif },
     rules, dini,
     storage: storageFor(req)
@@ -2211,39 +2236,75 @@ post('/api/riwayat/hapus-massal', async (req, res) => {
 /* =====================================================================
    MASUKAN & KENDALA (umpan balik pengguna → halaman rekap rahasia)
    ===================================================================== */
-get('/api/feedback', (req, res, q) => {
+get('/api/feedback', async (req, res, q) => {
   const user = guard(req, res, 'feedback', 'view'); if (!user) return;
   /* daftar milik sendiri + (bila berhak) seluruh masukan */
   const semua = dbm.can(user, 'feedback_admin', 'view');
-  const rows = dbm.feedbackRows({
+  const options = {
     userId: semua ? 0 : user.id, status: q.status || 'all',
     jenis: q.jenis || 'all', q: (q.q || '').trim(), limit: Number(q.limit) || 300
-  });
+  };
+  let rows, stats;
+  if (postgresFeedback) {
+    try {
+      const schema = feedbackSchemaOf(req);
+      [rows, stats] = await Promise.all([
+        postgresFeedback.list({ schema, ...options }),
+        postgresFeedback.stats(schema)
+      ]);
+    } catch (e) {
+      console.error('[feedback-postgres] list failed:', e.code || e.message);
+      return fail(res, 503, 'Layanan masukan PostgreSQL sementara tidak tersedia.');
+    }
+  } else {
+    rows = dbm.feedbackRows(options);
+    stats = dbm.feedbackStats();
+  }
   json(res, 200, {
     ok: true, rows, semua, jenis: dbm.FEEDBACK_JENIS, status_list: dbm.FEEDBACK_STATUS,
-    stats: dbm.feedbackStats()
+    stats
   });
 });
 post('/api/feedback', async (req, res) => {
   const user = guard(req, res, 'feedback', 'write'); if (!user) return;
   const b = await readBody(req);
   try {
-    const id = dbm.feedbackAdd(user, b);
+    const ta = dbm.tahunAktif();
+    const id = postgresFeedback
+      ? await postgresFeedback.add({ schema: feedbackSchemaOf(req), user, data: b, taId: ta ? ta.id : null })
+      : dbm.feedbackAdd(user, b);
     dbm.logAudit(user, 'TAMBAH', 'feedback', `Masukan/kendala baru (#${id}): ${String(b.judul || b.pesan || '').slice(0, 60)}`, ipOf(req));
     json(res, 200, { ok: true, id, pesan: 'Terima kasih! Masukan & kendala Anda sudah terkirim ke pengelola.' });
-  } catch (e) { fail(res, 400, e.message); }
+  } catch (e) {
+    if (e.message === 'Isi masukan/kendala wajib diisi (minimal 5 karakter).') return fail(res, 400, e.message);
+    console.error('[feedback-postgres] create failed:', e.code || e.message);
+    fail(res, 503, 'Layanan masukan PostgreSQL sementara tidak tersedia.');
+  }
 });
 post('/api/feedback/status', async (req, res) => {
   const user = guard(req, res, 'feedback_admin', 'write'); if (!user) return;
   const b = await readBody(req);
   const id = Number(b.id);
   const status = dbm.FEEDBACK_STATUS.some(s => s.key === b.status) ? b.status : 'dibaca';
-  const row = db.prepare('SELECT * FROM feedback WHERE id=?').get(id);
-  if (!row) return fail(res, 404, 'Masukan tidak ditemukan.');
-  db.prepare('UPDATE feedback SET status=?, balasan=?, balas_oleh=?, balas_at=?, updated_at=? WHERE id=?')
-    .run(status, b.balasan !== undefined ? String(b.balasan || '').slice(0, 2000) : row.balasan,
-      b.balasan !== undefined ? user.nama : row.balas_oleh,
-      b.balasan !== undefined ? dbm.now() : row.balas_at, dbm.now(), id);
+  if (postgresFeedback) {
+    try {
+      const updated = await postgresFeedback.update({
+        schema: feedbackSchemaOf(req), id, status,
+        reply: b.balasan, user
+      });
+      if (!updated) return fail(res, 404, 'Masukan tidak ditemukan.');
+    } catch (e) {
+      console.error('[feedback-postgres] update failed:', e.code || e.message);
+      return fail(res, 503, 'Layanan masukan PostgreSQL sementara tidak tersedia.');
+    }
+  } else {
+    const row = db.prepare('SELECT * FROM feedback WHERE id=?').get(id);
+    if (!row) return fail(res, 404, 'Masukan tidak ditemukan.');
+    db.prepare('UPDATE feedback SET status=?, balasan=?, balas_oleh=?, balas_at=?, updated_at=? WHERE id=?')
+      .run(status, b.balasan !== undefined ? String(b.balasan || '').slice(0, 2000) : row.balasan,
+        b.balasan !== undefined ? user.nama : row.balas_oleh,
+        b.balasan !== undefined ? dbm.now() : row.balas_at, dbm.now(), id);
+  }
   dbm.logAudit(user, 'UBAH', 'feedback', `Status masukan #${id} → ${status}`, ipOf(req));
   json(res, 200, { ok: true, pesan: 'Status masukan diperbarui.' });
 });
@@ -2252,9 +2313,19 @@ post('/api/feedback/delete', async (req, res) => {
   const b = await readBody(req);
   const ids = (Array.isArray(b.ids) ? b.ids : String(b.ids || b.id || '').split(',')).map(x => Number(x)).filter(Boolean);
   if (!ids.length) return fail(res, 400, 'Pilih minimal satu masukan.');
-  const r = db.prepare(`DELETE FROM feedback WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
-  dbm.logAudit(user, 'HAPUS', 'feedback', `Hapus ${r.changes} masukan/kendala`, ipOf(req));
-  json(res, 200, { ok: true, jumlah: r.changes, pesan: `${r.changes} masukan dihapus.` });
+  let deleted;
+  if (postgresFeedback) {
+    try {
+      deleted = await postgresFeedback.remove({ schema: feedbackSchemaOf(req), ids });
+    } catch (e) {
+      console.error('[feedback-postgres] delete failed:', e.code || e.message);
+      return fail(res, 503, 'Layanan masukan PostgreSQL sementara tidak tersedia.');
+    }
+  } else {
+    deleted = db.prepare(`DELETE FROM feedback WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids).changes;
+  }
+  dbm.logAudit(user, 'HAPUS', 'feedback', `Hapus ${deleted} masukan/kendala`, ipOf(req));
+  json(res, 200, { ok: true, jumlah: deleted, pesan: `${deleted} masukan dihapus.` });
 });
 
 /* ---------- analitik pola waktu & tempat ---------- */
@@ -4175,4 +4246,7 @@ server.listen(PORT, () => {
   console.log(`[smart-tata-tertib] http://localhost:${PORT} — DB ${dbm.DB_PATH}`);
   console.log(require('./tz').startupLine());
 });
-process.on('SIGTERM', () => server.close(() => process.exit(0)));
+process.on('SIGTERM', () => server.close(async () => {
+  if (postgres) await postgres.close();
+  process.exit(0);
+}));

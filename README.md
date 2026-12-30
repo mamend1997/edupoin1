@@ -139,6 +139,46 @@ ke project Railway tujuan; isi variable dengan nama atau ID service Railway. Bui
 Railpack dan Node.js 22+ (dibutuhkan dependency SQLite native), menjalankan `npm run build`,
 lalu menjalankan `npm start` di Railway.
 
+### Persiapan impor PostgreSQL
+
+`npm run test:migrate:postgres` menguji pemetaan skema. `npm run migrate:postgres` (default)
+memeriksa seluruh file SQLite di `data/` tanpa mengubah PostgreSQL. Hanya `npm run migrate:postgres -- --apply`
+menjalankan impor; perintah itu membaca `DATABASE_URL`, membuat
+skema `public` untuk control plane SaaS dan `tenant_<id>` untuk setiap database sekolah
+terdaftar; file SQLite yang tidak terdaftar masuk ke skema `legacy_<nama>`. Impor berjalan
+dalam satu transaksi dan menolak menimpa skema/tabel yang sudah ada.
+
+Fondasi runtime async PostgreSQL ada di `postgres-db.js`: query terparameterisasi, transaksi
+bersarang via savepoint, dan `search_path` yang dikunci per schema tenant di koneksi pool. Tesnya
+memakai pool tiruan dan PGlite; sudah ada integrasi terbatas pada HTTP health check serta service
+pilot Masukan & Kendala.
+`postgres-sql.js` menangani placeholder `?`, `INSERT OR IGNORE`, dan `IFNULL` pada query yang
+dialihkan melalui adapter; konstruksi yang belum setara (mis. `INSERT OR REPLACE` dan `json_each`)
+ditolak secara eksplisit agar tidak diam-diam mengubah perilaku.
+Jika `DATABASE_URL` tersedia, adapter dipasang di aplikasi dan endpoint terjaga Super Admin
+`GET /api/super/postgres/health` menguji koneksi, transaksi, dan kesiapan schema template.
+
+`npm run generate:postgres:schema` membuat `migrations/postgres/000-schema.sql` dari database
+SQLite baru yang disiapkan di folder sementara; perintah ini tidak membuka database lokal
+`data/`. Skema memuat control plane di `public` dan template struktur sekolah di
+`tenant_template`. `postgres-db.js` dapat memprovisikan schema `tenant_<id>` dari template
+tersebut dengan tabel/index terisolasi. Generator belum menjalankan SQL terhadap server PostgreSQL.
+
+Pilot domain pertama tersedia untuk Masukan & Kendala melalui `POSTGRES_FEEDBACK=1`.
+Dalam mode ini daftar, pembuatan, perubahan status/balasan, penghapusan, statistik halaman
+Masukan, dan angka dashboard dibaca/ditulis pada schema tenant PostgreSQL. Tanpa flag, semua
+operasi tetap memakai SQLite. Flag ini **hanya boleh diaktifkan setelah data feedback tenant
+sudah diimpor dan schema target sudah dimigrasikan**; autentikasi, RBAC, audit, serta domain
+lainnya masih memakai SQLite. Koneksi/tenant PostgreSQL yang gagal menghasilkan respons error
+eksplisit, tidak ada fallback otomatis ke SQLite yang dapat membuat split-brain. Uji CRUD/
+isolasi service dengan `npm run test:migrate:postgres`; tes ini memakai PGlite, bukan server
+PostgreSQL Dokploy.
+
+**Pilot feedback bukan migrasi penuh dan belum membuktikan kompatibilitas Dokploy.**
+Jangan arahkan deployment aktif ke PostgreSQL sebelum data sudah diimpor dan seluruh domain,
+autentikasi/control plane, backup/restore, serta migrasi schema selesai diuji terhadap PostgreSQL
+target.
+
 Kuota penyimpanan aplikasi bawaan adalah **5 GB (5120 MB)**. Migrasi otomatis menaikkan nilai
 lama yang masih tepat 1 GB; kuota lain yang sudah dikustomisasi tetap dipertahankan. Kuota ini
 adalah indikator penyimpanan aplikasi, terpisah dari kapasitas Railway Volume yang dikonfigurasi
