@@ -11,8 +11,9 @@
     "start": "node server.js",
     "dev": "node server.js",
     "migrate:postgres": "node scripts/migrate-sqlite-to-postgres.js",
+    "migrate:postgres:upload": "node --env-file=.env.local scripts/upload-sqlite-migration.js",
     "generate:postgres:schema": "node scripts/generate-postgres-schema.js",
-    "test:migrate:postgres": "node --test dev-tests/sqlite-postgres-migrate.js dev-tests/sqlite-migration-upload.js dev-tests/postgres-db.js dev-tests/postgres-sql.js dev-tests/postgres-integration.mjs dev-tests/postgres-feedback.mjs"
+    "test:migrate:postgres": "node --test dev-tests/sqlite-postgres-migrate.js dev-tests/sqlite-migration-upload.js dev-tests/sqlite-migration-sender.js dev-tests/postgres-db.js dev-tests/postgres-sql.js dev-tests/postgres-integration.mjs dev-tests/postgres-feedback.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

@@ -5,8 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ALLOWED_FILES = new Set(['saas.sqlite', 'tata-tertib.sqlite']);
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 const MAX_SESSION_MS = 30 * 60 * 1000;
 const TOKEN_HEADER = 'x-migration-token';
 
@@ -22,6 +22,49 @@ function matchesToken(expected, actual) {
   const left = Buffer.from(expected);
   const right = Buffer.from(actual);
   return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function isWithin(parent, candidate) {
+  const relative = path.relative(parent, candidate);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function uploadFileKey(value) {
+  const file = String(value || '').replace(/\\/g, '/');
+  if (!file || file.startsWith('/') || /^[a-z]:/i.test(file)
+    || file.split('/').some(part => !part || part === '.' || part === '..')
+    || !/\.sqlite$/i.test(file)) return '';
+  return file;
+}
+
+function expectedFiles(controlFile, workspace, dataDir) {
+  const Database = require('better-sqlite3');
+  const db = new Database(controlFile, { readonly: true, fileMustExist: true });
+  try {
+    const hasTenants = db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tenants'"
+    ).get();
+    if (!hasTenants) throw new Error('Tabel tenants tidak ditemukan pada control plane.');
+
+    const files = new Set(['saas.sqlite']);
+    for (const tenant of db.prepare('SELECT id, db_file FROM tenants ORDER BY id').all()) {
+      if (!Number.isSafeInteger(Number(tenant.id)) || Number(tenant.id) < 1) {
+        throw new Error('Ditemukan ID tenant yang tidak valid pada control plane.');
+      }
+      const storedPath = String(tenant.db_file || '').replace(/[\\/]/g, path.sep);
+      if (!storedPath) throw new Error(`Path database tenant ${tenant.id} kosong.`);
+      const target = path.resolve(workspace, storedPath);
+      if (!isWithin(dataDir, target) || !/\.sqlite$/i.test(target)) {
+        throw new Error(`Path database tenant ${tenant.id} berada di luar folder data.`);
+      }
+      const key = path.relative(dataDir, target).split(path.sep).join('/');
+      if (files.has(key)) throw new Error(`Path database tenant duplikat: ${tenant.id}.`);
+      files.add(key);
+    }
+    return files;
+  } finally {
+    db.close();
+  }
 }
 
 async function readUpload(req, expectedBytes) {
@@ -72,6 +115,8 @@ function createMigrationUpload({
   let busy = false;
   let consumed = false;
   let expiresAt = null;
+  let totalBytes = 0;
+  let expected = null;
   const received = new Set();
   let cleanupTimer;
   const cleanup = () => {
@@ -93,9 +138,15 @@ function createMigrationUpload({
     }
     if (busy) return json(res, 409, { ok: false, error: 'Migrasi sedang berjalan.' });
 
-    const file = String(query && query.file || '');
-    if (!ALLOWED_FILES.has(file)) {
+    const file = uploadFileKey(query && query.file);
+    if (!file) {
       return json(res, 400, { ok: false, error: 'Nama berkas tidak diizinkan.' });
+    }
+    if (!expected && file !== 'saas.sqlite') {
+      return json(res, 409, { ok: false, error: 'Unggah saas.sqlite terlebih dahulu.' });
+    }
+    if (expected && !expected.has(file)) {
+      return json(res, 400, { ok: false, error: 'Berkas tidak dirujuk oleh control plane.' });
     }
     if (received.has(file)) {
       return json(res, 409, { ok: false, error: 'Berkas tersebut sudah diterima.' });
@@ -116,7 +167,18 @@ function createMigrationUpload({
     busy = true;
     try {
       const bytes = await readUpload(req, contentLength);
-      const target = path.join(dataDir, file);
+      if (totalBytes + bytes.length > MAX_TOTAL_BYTES) {
+        const error = new Error('Total berkas migrasi terlalu besar.');
+        error.status = 413;
+        throw error;
+      }
+      const target = path.join(dataDir, ...file.split('/'));
+      if (!isWithin(dataDir, target)) {
+        const error = new Error('Path berkas tidak valid.');
+        error.status = 400;
+        throw error;
+      }
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
       const partial = `${target}.part`;
       await fs.promises.writeFile(partial, bytes, { flag: 'w' });
 
@@ -131,10 +193,20 @@ function createMigrationUpload({
         sourceDb.close();
       }
       await fs.promises.rename(partial, target);
+      if (file === 'saas.sqlite') {
+        try {
+          expected = expectedFiles(target, workspace, dataDir);
+        } catch (error) {
+          cleanup();
+          throw error;
+        }
+      }
       received.add(file);
+      totalBytes += bytes.length;
 
-      if (received.size < ALLOWED_FILES.size) {
-        return json(res, 202, { ok: true, received: file, waiting_for: [...ALLOWED_FILES].filter(name => !received.has(name)) });
+      const waitingFor = [...(expected || [])].filter(name => !received.has(name));
+      if (waitingFor.length) {
+        return json(res, 202, { ok: true, received: file, waiting_for: waitingFor });
       }
 
       const migration = require('./migrate-sqlite-to-postgres');
@@ -169,4 +241,4 @@ function createMigrationUpload({
   return { enabled, handle, workspace };
 }
 
-module.exports = { createMigrationUpload, MAX_FILE_BYTES };
+module.exports = { createMigrationUpload, MAX_FILE_BYTES, MAX_TOTAL_BYTES, uploadFileKey };

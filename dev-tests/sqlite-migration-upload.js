@@ -35,20 +35,27 @@ function sqliteFixture(file, sql) {
   db.close();
 }
 
-test('accepts only authenticated SQLite snapshots and migrates once after both arrive', async () => {
+test('accepts only referenced SQLite snapshots and migrates once after all tenants arrive', async () => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-upload-test-'));
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-upload-source-'));
   const token = 'test-token-'.repeat(5);
   const sourceData = path.join(fixture, 'data');
   const controlFile = path.join(sourceData, 'saas.sqlite');
-  const tenantFile = path.join(sourceData, 'tata-tertib.sqlite');
+  const tenantFile = path.join(sourceData, 'incoming', 'tata-tertib.sqlite');
+  const secondTenantFile = path.join(sourceData, 'incoming', 'sekolah', 'second.sqlite');
   sqliteFixture(controlFile, `
     CREATE TABLE tenants (id INTEGER PRIMARY KEY, db_file TEXT NOT NULL);
-    INSERT INTO tenants(id, db_file) VALUES (1, 'data/tata-tertib.sqlite');
+    INSERT INTO tenants(id, db_file) VALUES
+      (1, 'data/incoming/tata-tertib.sqlite'),
+      (2, 'data/incoming/sekolah/second.sqlite');
   `);
   sqliteFixture(tenantFile, `
     CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
     INSERT INTO users(id, username) VALUES (1, 'school-admin');
+  `);
+  sqliteFixture(secondTenantFile, `
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+    INSERT INTO users(id, username) VALUES (1, 'second-admin');
   `);
 
   let migrations = 0;
@@ -63,7 +70,7 @@ test('accepts only authenticated SQLite snapshots and migrates once after both a
     migrate: async ({ databaseUrl }) => {
       migrations += 1;
       assert.equal(databaseUrl, 'postgres://placeholder');
-      return { databases: 2, tables: 2 };
+      return { databases: 3, tables: 3 };
     }
   });
 
@@ -80,16 +87,35 @@ test('accepts only authenticated SQLite snapshots and migrates once after both a
     res = response();
     await upload.handle(request(fs.readFileSync(controlFile), token), res, { file: 'saas.sqlite' });
     assert.equal(res.statusCode, 202);
-    assert.deepEqual(res.body.waiting_for, ['tata-tertib.sqlite']);
+    assert.deepEqual(res.body.waiting_for, [
+      'incoming/tata-tertib.sqlite',
+      'incoming/sekolah/second.sqlite'
+    ]);
 
     res = response();
-    await upload.handle(request(fs.readFileSync(tenantFile), token), res, { file: 'tata-tertib.sqlite' });
+    await upload.handle(request(fs.readFileSync(tenantFile), token), res, { file: '../saas.sqlite' });
+    assert.equal(res.statusCode, 400);
+
+    res = response();
+    await upload.handle(request(fs.readFileSync(tenantFile), token), res, { file: 'incoming/other.sqlite' });
+    assert.equal(res.statusCode, 400);
+
+    res = response();
+    await upload.handle(request(fs.readFileSync(tenantFile), token), res, { file: 'incoming/tata-tertib.sqlite' });
+    assert.equal(res.statusCode, 202);
+
+    res = response();
+    await upload.handle(
+      request(fs.readFileSync(secondTenantFile), token),
+      res,
+      { file: 'incoming/sekolah/second.sqlite' }
+    );
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, {
       ok: true,
-      databases: 2,
-      tables: 2,
-      dry_run: { databases: 2, tables: 2 }
+      databases: 3,
+      tables: 3,
+      dry_run: { databases: 3, tables: 3 }
     });
     assert.equal(migrations, 1);
 
