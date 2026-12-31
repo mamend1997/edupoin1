@@ -49,7 +49,10 @@ function createMigrationUpload({
   databaseUrl = '',
   baseDir = os.tmpdir(),
   dryRun,
-  migrate
+  migrate,
+  now = Date.now,
+  schedule = setTimeout,
+  cancel = clearTimeout
 } = {}) {
   const configuredToken = String(token || '');
   if (configuredToken && configuredToken.length < 32) {
@@ -60,7 +63,6 @@ function createMigrationUpload({
   }
 
   const enabled = Boolean(configuredToken && databaseUrl);
-  const expiresAt = Date.now() + MAX_SESSION_MS;
   const workspace = enabled
     ? fs.mkdtempSync(path.join(baseDir, 'stt-sqlite-migration-'))
     : '';
@@ -69,23 +71,20 @@ function createMigrationUpload({
 
   let busy = false;
   let consumed = false;
+  let expiresAt = null;
   const received = new Set();
   let cleanupTimer;
   const cleanup = () => {
     if (consumed) return;
     consumed = true;
-    if (cleanupTimer) clearTimeout(cleanupTimer);
+    if (cleanupTimer) cancel(cleanupTimer);
     fs.rmSync(workspace, { recursive: true, force: true });
   };
-  if (enabled) {
-    cleanupTimer = setTimeout(cleanup, MAX_SESSION_MS);
-    cleanupTimer.unref();
-  }
 
   async function handle(req, res, query) {
     if (!enabled) return json(res, 404, { ok: false, error: 'Endpoint tidak ditemukan.' });
     if (consumed) return json(res, 410, { ok: false, error: 'Akses migrasi sudah digunakan.' });
-    if (Date.now() >= expiresAt) {
+    if (expiresAt !== null && now() >= expiresAt) {
       cleanup();
       return json(res, 410, { ok: false, error: 'Sesi migrasi sudah kedaluwarsa.' });
     }
@@ -109,6 +108,11 @@ function createMigrationUpload({
       return json(res, 413, { ok: false, error: 'Content-Length tidak valid atau terlalu besar.' });
     }
 
+    if (expiresAt === null) {
+      expiresAt = now() + MAX_SESSION_MS;
+      cleanupTimer = schedule(cleanup, MAX_SESSION_MS);
+      if (cleanupTimer && typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+    }
     busy = true;
     try {
       const bytes = await readUpload(req, contentLength);

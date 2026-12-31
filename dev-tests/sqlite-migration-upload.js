@@ -7,7 +7,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const test = require('node:test');
 const Database = require('better-sqlite3');
-const { createMigrationUpload } = require('../scripts/sqlite-migration-upload');
+const { createMigrationUpload, MAX_SESSION_MS } = require('../scripts/sqlite-migration-upload');
 
 function response() {
   return {
@@ -52,10 +52,14 @@ test('accepts only authenticated SQLite snapshots and migrates once after both a
   `);
 
   let migrations = 0;
+  let clock = Date.now();
   const upload = createMigrationUpload({
     token,
     databaseUrl: 'postgres://placeholder',
     baseDir,
+    now: () => clock,
+    schedule: () => ({ unref() {} }),
+    cancel() {},
     migrate: async ({ databaseUrl }) => {
       migrations += 1;
       assert.equal(databaseUrl, 'postgres://placeholder');
@@ -68,6 +72,7 @@ test('accepts only authenticated SQLite snapshots and migrates once after both a
     await upload.handle(request(fs.readFileSync(controlFile), 'wrong-token'), res, { file: 'saas.sqlite' });
     assert.equal(res.statusCode, 401);
 
+    clock += MAX_SESSION_MS + 1;
     res = response();
     await upload.handle(request(Buffer.from('not a database'), token), res, { file: 'saas.sqlite' });
     assert.equal(res.statusCode, 422);
