@@ -7,7 +7,11 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const test = require('node:test');
 const Database = require('better-sqlite3');
-const { createMigrationUpload, MAX_SESSION_MS } = require('../scripts/sqlite-migration-upload');
+const {
+  createMigrationUpload,
+  resolveMigrationDatabaseUrl,
+  MAX_SESSION_MS
+} = require('../scripts/sqlite-migration-upload');
 
 function response() {
   return {
@@ -34,6 +38,26 @@ function sqliteFixture(file, sql) {
   db.exec(sql);
   db.close();
 }
+
+test('resolves an isolated migration database while preserving the app connection options', () => {
+  const databaseUrl = 'postgres://user:password@db.example/app?sslmode=require';
+  assert.equal(
+    resolveMigrationDatabaseUrl({ databaseUrl, migrationDatabaseName: 'edupoin_migration' }),
+    'postgres://user:password@db.example/edupoin_migration?sslmode=require'
+  );
+  assert.equal(
+    resolveMigrationDatabaseUrl({
+      databaseUrl,
+      migrationDatabaseUrl: 'postgres://migration-target/db'
+    }),
+    'postgres://migration-target/db'
+  );
+  assert.equal(resolveMigrationDatabaseUrl({ databaseUrl }), databaseUrl);
+  assert.throws(
+    () => resolveMigrationDatabaseUrl({ databaseUrl, migrationDatabaseName: 'bad/name' }),
+    /MIGRATION_DATABASE_NAME/
+  );
+});
 
 test('accepts only referenced SQLite snapshots and migrates once after all tenants arrive', async () => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-upload-test-'));

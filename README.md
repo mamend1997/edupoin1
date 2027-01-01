@@ -147,6 +147,11 @@ menjalankan impor; perintah itu membaca `DATABASE_URL`, membuat
 skema `public` untuk control plane SaaS dan `tenant_<id>` untuk setiap database sekolah
 terdaftar; file SQLite yang tidak terdaftar masuk ke skema `legacy_<nama>`. Impor berjalan
 dalam satu transaksi dan menolak menimpa skema/tabel yang sudah ada.
+Endpoint impor sementara Dokploy memakai `DATABASE_URL` secara default. Untuk menguji
+snapshot sebelum cutover tanpa menyentuh database aplikasi, set `MIGRATION_DATABASE_NAME`
+ke nama database staging yang sudah dibuat pada server PostgreSQL yang sama; koneksi
+memakai host, kredensial, dan opsi SSL dari `DATABASE_URL`. Setelah verifikasi, lakukan
+cutover secara terpisah dan hapus token impor.
 
 Fondasi runtime async PostgreSQL ada di `postgres-db.js`: query terparameterisasi, transaksi
 bersarang via savepoint, dan `search_path` yang dikunci per schema tenant di koneksi pool. Tesnya

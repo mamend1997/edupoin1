@@ -919,7 +919,9 @@ if (postgresAuthStage) {
 const assistantRate = new Map();
 const sqliteMigrationUpload = require('./scripts/sqlite-migration-upload').createMigrationUpload({
   token: process.env.MIGRATION_UPLOAD_TOKEN,
-  databaseUrl: process.env.DATABASE_URL
+  databaseUrl: process.env.DATABASE_URL,
+  migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL,
+  migrationDatabaseName: process.env.MIGRATION_DATABASE_NAME
 });
 post('/api/internal/sqlite-migration/upload', (req, res, query) => sqliteMigrationUpload.handle(req, res, query), { saas: true });
 

@@ -37,6 +37,26 @@ function uploadFileKey(value) {
   return file;
 }
 
+function resolveMigrationDatabaseUrl({
+  databaseUrl = '',
+  migrationDatabaseUrl = '',
+  migrationDatabaseName = ''
+} = {}) {
+  const explicitUrl = String(migrationDatabaseUrl || '').trim();
+  if (explicitUrl) return explicitUrl;
+
+  const name = String(migrationDatabaseName || '').trim();
+  if (!name) return String(databaseUrl || '');
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name)) {
+    throw new Error('MIGRATION_DATABASE_NAME tidak valid.');
+  }
+  if (!databaseUrl) return '';
+
+  const url = new URL(String(databaseUrl));
+  url.pathname = `/${name}`;
+  return url.toString();
+}
+
 function expectedFiles(controlFile, workspace, dataDir) {
   const Database = require('better-sqlite3');
   const db = new Database(controlFile, { readonly: true, fileMustExist: true });
@@ -90,6 +110,8 @@ async function readUpload(req, expectedBytes) {
 function createMigrationUpload({
   token = '',
   databaseUrl = '',
+  migrationDatabaseUrl = '',
+  migrationDatabaseName = '',
   baseDir = os.tmpdir(),
   dryRun,
   migrate,
@@ -98,14 +120,19 @@ function createMigrationUpload({
   cancel = clearTimeout
 } = {}) {
   const configuredToken = String(token || '');
+  const targetDatabaseUrl = resolveMigrationDatabaseUrl({
+    databaseUrl,
+    migrationDatabaseUrl,
+    migrationDatabaseName
+  });
   if (configuredToken && configuredToken.length < 32) {
     throw new Error('MIGRATION_UPLOAD_TOKEN harus berisi minimal 32 karakter.');
   }
-  if (configuredToken && !databaseUrl) {
+  if (configuredToken && !targetDatabaseUrl) {
     throw new Error('MIGRATION_UPLOAD_TOKEN memerlukan DATABASE_URL.');
   }
 
-  const enabled = Boolean(configuredToken && databaseUrl);
+  const enabled = Boolean(configuredToken && targetDatabaseUrl);
   const workspace = enabled
     ? fs.mkdtempSync(path.join(baseDir, 'stt-sqlite-migration-'))
     : '';
@@ -215,7 +242,7 @@ function createMigrationUpload({
       const plan = { appDir: workspace, dataDir };
       try {
         const source = await runDryRun(plan);
-        const result = await runMigration({ ...plan, databaseUrl });
+        const result = await runMigration({ ...plan, databaseUrl: targetDatabaseUrl });
         cleanup();
         return json(res, 200, { ok: true, ...result, dry_run: source });
       } catch (error) {
@@ -241,4 +268,10 @@ function createMigrationUpload({
   return { enabled, handle, workspace };
 }
 
-module.exports = { createMigrationUpload, MAX_FILE_BYTES, MAX_TOTAL_BYTES, uploadFileKey };
+module.exports = {
+  createMigrationUpload,
+  resolveMigrationDatabaseUrl,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
+  uploadFileKey
+};
