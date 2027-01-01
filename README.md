@@ -251,9 +251,11 @@ pengaturan dan pengiriman WA rekap Wali Kelas memakai PostgreSQL. Scheduler Post
 ALFA otomatis dan rekap WA Wali Kelas; scheduler WA kelas legacy berbasis SQLite tidak berjalan
 dalam mode ini. Kanal aduan, layanan BK, asesmen, bank soal, analisis, import/export, dan dokumen
 BK/asesmen juga memakai PostgreSQL dengan validasi token publik, identitas, RBAC, dan isolasi tenant.
-Kalender Akademik sudah mendukung daftar, simpan massal per rentang/hari, hapus satu/rentang, dan
-pengaturan semester/warna/pengawas pada PostgreSQL. Cetak, ekspor Excel, dan ekspor Word kalender
-belum dialihkan dan tetap fail-closed. Fitur akademik terkait lain yang belum dipindah (mis. monitor
+Kalender Akademik sudah mendukung daftar, simpan massal per rentang/hari, hapus satu/rentang,
+pengaturan semester/warna/pengawas, serta cetak/PDF, ekspor Excel, dan ekspor Word dari schema tenant
+PostgreSQL. Seluruh dokumen memakai sumber data dan identitas sekolah PostgreSQL yang sama, memeriksa
+izin lihat kalender, dan mencatat audit tenant; kegagalan database tetap fail-closed. Fitur akademik
+terkait lain yang belum dipindah (mis. monitor
 KBM, tukar jadwal, dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin
 kelas juga belum dialihkan.
 Mode ini **bukan cutover dan tidak boleh dipakai untuk deployment pengguna**. Tes `postgres-auth`

@@ -3,13 +3,20 @@
 module.exports = function mountPostgresScheduleRoutes(api) {
   const {
     get, post, del, json, fail, readBody, contextOf, controlPlane, tenantData,
-    scheduleData, calendarData, dbm, lib, ipOf, today
+    scheduleData, calendarData, calendarDocuments, identity, dbm, lib, ipOf, today
   } = api;
   if (!scheduleData || typeof scheduleData.saveSlot !== 'function') {
     throw new TypeError('Service rute jadwal PostgreSQL belum dipasang.');
   }
-  if (!calendarData || typeof calendarData.list !== 'function') {
+  if (!calendarData || typeof calendarData.list !== 'function'
+    || typeof calendarData.document !== 'function') {
     throw new TypeError('Service kalender akademik PostgreSQL belum dipasang.');
+  }
+  if (!calendarDocuments || typeof calendarDocuments.printHtml !== 'function'
+    || typeof calendarDocuments.excelBuffer !== 'function'
+    || typeof calendarDocuments.wordHtml !== 'function'
+    || !identity || typeof identity.recordTenantAudit !== 'function') {
+    throw new TypeError('Generator dokumen kalender PostgreSQL belum dipasang.');
   }
   const routeOptions = { postgresTenant: true };
   const bool = value => value === true || value === 1 || value === '1' || value === 'true';
@@ -157,6 +164,52 @@ module.exports = function mountPostgresScheduleRoutes(api) {
       return json(res, 200, await calendarData.saveSettings(
         context.tenant.id, context.user, body, ipOf(req)
       ));
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  get('/api/kalender-akademik/cetak', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'view' }]);
+    if (!context) return;
+    try {
+      const data = await calendarData.document(context.tenant.id, query.ta);
+      const html = calendarDocuments.printHtml(data, query);
+      await identity.recordTenantAudit(context.tenant.id, context.user, 'CETAK', 'jadwal',
+        `Cetak kalender akademik (semester ${query.semester || 'semua'})`, ipOf(req));
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(html);
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  get('/api/kalender-akademik/export', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'view' }]);
+    if (!context) return;
+    try {
+      const data = await calendarData.document(context.tenant.id, query.ta);
+      const buffer = calendarDocuments.excelBuffer(data);
+      await identity.recordTenantAudit(context.tenant.id, context.user, 'EXPORT', 'jadwal',
+        'Ekspor Excel kalender akademik', ipOf(req));
+      const filename = `kalender-akademik-${String(data.ta.nama || today()).replace(/[^\w.-]+/g, '-')}.xlsx`;
+      return sendBuffer(res, buffer,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename);
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  get('/api/kalender-akademik/word', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'view' }]);
+    if (!context) return;
+    try {
+      const data = await calendarData.document(context.tenant.id, query.ta);
+      const html = calendarDocuments.wordHtml(data, query);
+      await identity.recordTenantAudit(context.tenant.id, context.user, 'EXPORT', 'jadwal',
+        'Ekspor Word kalender akademik', ipOf(req));
+      const filename = `kalender-akademik-${today()}.doc`;
+      res.writeHead(200, {
+        'Content-Type': 'application/msword; charset=utf-8',
+        'Content-Length': Buffer.byteLength(html),
+        'Cache-Control': 'no-store',
+        'Content-Disposition': `attachment; filename="${filename}"`
+      });
+      return res.end(html);
     } catch (error) { return err(res, error); }
   }, routeOptions);
 

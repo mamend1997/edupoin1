@@ -13,7 +13,12 @@ function setup(seed = []) {
   const settings = {
     sekolah_nama: 'Sekolah PG',
     kal_warna: '',
-    ta_aktif: '12'
+    ta_aktif: '12',
+    kepala_nama: 'Kepala Sekolah PG',
+    jadwal_kepala_nama: 'Kepala Desain PG',
+    jadwal_wakasek_nama: 'Wakasek PG',
+    jadwal_pengawas_nama: 'Pengawas PG',
+    jadwal_wakasek_jabatan: 'Wakasek Kurikulum'
   };
   const postgres = {
     schemaForTenantId: id => `tenant_${id}`,
@@ -197,4 +202,22 @@ test('calendar settings validate semester ranges and save colors and names in te
   assert.equal(JSON.parse(settings.kal_warna).libur.text, '#FFFFFF');
   assert.equal(result.semester.genap.mulai, '2027-01-01');
   assert.equal(audits.length, 1);
+});
+
+test('calendar document data is assembled from the selected PostgreSQL tenant and semester settings', async () => {
+  const { service, calls } = setup([
+    { id: 1, ta_id: 12, tanggal: '2026-08-17', kategori: 'libur', judul: 'Hari Kemerdekaan', nonaktif: 1 },
+    { id: 2, ta_id: 12, tanggal: '2027-02-01', kategori: 'ujian', judul: 'Ujian', nonaktif: 1 }
+  ]);
+  const data = await service.document(44, '12');
+  assert.equal(data.ta.nama, '2026/2027');
+  assert.equal(data.taId, 12);
+  assert.equal(data.bagian[0].label, 'Semester 1 (Ganjil)');
+  assert.ok(data.bagian[0].rows.some(row => row.judul === 'Hari Kemerdekaan'));
+  assert.ok(data.bagian[1].rows.some(row => row.judul === 'Ujian'));
+  assert.deepEqual(data.cfg.hari, [1, 2, 3, 4, 5]);
+  assert.deepEqual(data.kepala, { nama: 'Kepala Desain PG', nip: '' });
+  assert.equal(data.wakasek.jabatan, 'Wakasek Kurikulum');
+  assert.equal(data.pengawas.nama, 'Pengawas PG');
+  assert.ok(calls.some(call => call[0] === 'schema' && call[1] === 'tenant_44'));
 });

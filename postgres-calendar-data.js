@@ -303,7 +303,98 @@ function createPostgresCalendarData(postgres, identity, tenantData, dbm, options
     };
   }
 
-  return Object.freeze({ list, save, remove, saveSettings });
+  function monthKeys(range) {
+    const start = clean(range && range.mulai).slice(0, 7);
+    const end = clean(range && range.selesai).slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(start) || !/^\d{4}-\d{2}$/.test(end) || start > end) return [];
+    const out = [];
+    let [year, month] = start.split('-').map(Number);
+    const [lastYear, lastMonth] = end.split('-').map(Number);
+    while (year < lastYear || (year === lastYear && month <= lastMonth)) {
+      out.push(`${year}-${String(month).padStart(2, '0')}`);
+      month++;
+      if (month > 12) { month = 1; year++; }
+    }
+    return out;
+  }
+
+  async function document(tenantId, requestedYear) {
+    const [calendar, yearResult, settings, schedule] = await Promise.all([
+      list(tenantId, requestedYear),
+      tenantData.resolveYear(tenantId, requestedYear),
+      tenantData.settings(tenantId),
+      tenantData.scheduleSettings(tenantId)
+    ]);
+    const year = yearResult && yearResult.selected;
+    if (!year) throw bad('Tahun pelajaran belum tersedia.');
+    const bagian = ['ganjil', 'genap'].map(jenis => {
+      const rentang = calendar.semester[jenis];
+      const bulan = monthKeys(rentang);
+      return {
+        jenis,
+        label: jenis === 'ganjil' ? 'Semester 1 (Ganjil)' : 'Semester 2 (Genap)',
+        rentang,
+        bulan,
+        rows: calendar.rows.filter(row => {
+          const date = clean(row.tanggal).slice(0, 10);
+          return date >= rentang.mulai && date <= rentang.selesai;
+        })
+      };
+    });
+    const currentDate = String(typeof options.today === 'function'
+      ? options.today() : new Date().toISOString().slice(0, 10)).split('-');
+    const monthNames = libMonthNames();
+    const design = {
+      pengawas_nama: clean(settings.jadwal_pengawas_nama) || clean(settings.kal_pengawas_nama),
+      pengawas_nip: clean(settings.jadwal_pengawas_nip) || clean(settings.kal_pengawas_nip),
+      tempat: clean(settings.jadwal_ttd_tempat) || clean(settings.print_tempat),
+      tanggal: clean(settings.jadwal_ttd_tanggal)
+        || `${monthNames[Math.max(0, Number(currentDate[1]) - 1)]} ${currentDate[0] || ''}`.trim(),
+      kepala_nama: clean(settings.jadwal_kepala_nama) || clean(settings.kepala_nama),
+      kepala_nip: clean(settings.jadwal_kepala_nip) || clean(settings.kepala_nip),
+      wakasek_nama: clean(settings.jadwal_wakasek_nama) || clean(settings.wakasek_nama),
+      wakasek_nip: clean(settings.jadwal_wakasek_nip) || clean(settings.wakasek_nip),
+      wakasek_jabatan: clean(settings.jadwal_wakasek_jabatan) || 'Wakasek Kurikulum'
+    };
+    const yearRange = {
+      mulai: clean(year.tanggal_mulai).slice(0, 10) || bagian[0].rentang.mulai,
+      selesai: clean(year.tanggal_selesai).slice(0, 10) || bagian[1].rentang.selesai
+    };
+    return {
+      taId: Number(year.id),
+      ta: {
+        id: Number(year.id), nama: clean(year.nama),
+        tanggal_mulai: clean(year.tanggal_mulai).slice(0, 10),
+        tanggal_selesai: clean(year.tanggal_selesai).slice(0, 10)
+      },
+      semester: calendar.semester,
+      warna: calendar.warna,
+      rows: calendar.rows,
+      bagian,
+      cfg: { hari: calendar.hari_aktif },
+      settings,
+      kategoriLabel: Object.fromEntries(categories.map(row => [row.key, row.label])),
+      bulanTahun: monthKeys(yearRange),
+      judul: clean(settings.kal_judul) || 'KALENDER AKADEMIK',
+      tempat: design.tempat,
+      tanggal: design.tanggal,
+      pengawas: { nama: design.pengawas_nama, nip: design.pengawas_nip },
+      kepala: { nama: design.kepala_nama, nip: design.kepala_nip },
+      wakasek: {
+        nama: design.wakasek_nama, nip: design.wakasek_nip,
+        jabatan: design.wakasek_jabatan
+      },
+      hariEfektif: Object.fromEntries(calendar.bulan.map(row => [row.bulan, row])),
+      hariLabel: dbm.HARI_LABEL || []
+    };
+  }
+
+  function libMonthNames() {
+    return ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli',
+      'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  }
+
+  return Object.freeze({ list, save, remove, saveSettings, document });
 }
 
 module.exports = { createPostgresCalendarData };

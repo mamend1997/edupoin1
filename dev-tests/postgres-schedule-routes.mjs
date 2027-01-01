@@ -12,6 +12,8 @@ function setup() {
   const user = { id: 7, nama: 'Admin PG', role: 'admin' };
   const savedSettings = [];
   const tenantSettings = { sekolah_nama: 'Sekolah PG' };
+  const audits = [];
+  const documentCalls = [];
   let canAccess = true;
   const api = {
     get: add('GET'), post: add('POST'), del: add('DELETE'),
@@ -62,18 +64,29 @@ function setup() {
     },
     calendarData: {
       async list(...args) { calls.push(['calendarList', ...args]); return { ta: 12, rows: [] }; },
+      async document(...args) { documentCalls.push(args); return { ta: { nama: '2026/2027' } }; },
       async save(...args) { calls.push(['calendarSave', ...args]); return { ok: true, jumlah: 1 }; },
       async remove(...args) { calls.push(['calendarRemove', ...args]); return { ok: true, jumlah: 1 }; },
       async saveSettings(...args) { calls.push(['calendarSettings', ...args]); return { ok: true }; }
     },
+    calendarDocuments: {
+      printHtml(_data, query) { return `print:${query.orient || 'portrait'}`; },
+      excelBuffer() { return Buffer.from('PK\x03\x04calendar'); },
+      wordHtml() { return '<html>word</html>'; }
+    },
+    identity: {
+      async recordTenantAudit(...args) { audits.push(args); }
+    },
     dbm: { userRoleList: () => ['admin'], HARI_LABEL: ['Minggu', 'Senin'] },
     lib: { xlsxBuffer: () => Buffer.from('xlsx'), esc: value => String(value) },
-    identity: { async recordTenantAudit() {} },
     ipOf: () => '127.0.0.1',
     today: () => '2027-01-03'
   };
   mountScheduleRoutes(api);
-  return { routes, calls, api, tenant, user, savedSettings, setCanAccess: value => { canAccess = value; } };
+  return {
+    routes, calls, api, tenant, user, savedSettings, audits, documentCalls,
+    setCanAccess: value => { canAccess = value; }
+  };
 }
 
 test('schedule routes are explicitly PostgreSQL tenant routes and dispatch writes through the PG service', async () => {
@@ -134,6 +147,63 @@ test('calendar routes use PostgreSQL services and enforce feature permissions', 
   );
   assert.equal(forbidden, undefined);
   assert.equal(calls.some(call => call[0] === 'calendarRemove'), false);
+});
+
+test('calendar print and office exports use PostgreSQL document data, auth, and audit', async () => {
+  const { routes, documentCalls, audits, setCanAccess } = setup();
+  const paths = [
+    'GET /api/kalender-akademik/cetak',
+    'GET /api/kalender-akademik/export',
+    'GET /api/kalender-akademik/word'
+  ];
+  for (const path of paths) assert.equal(routes.get(path).options?.postgresTenant, true);
+
+  const responseOf = () => ({
+    status: 0, headers: {}, body: null,
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    end(body) { this.body = body; return body; }
+  });
+  const printResponse = responseOf();
+  await routes.get(paths[0]).fn({}, printResponse, { ta: '12', orient: 'landscape' }, {});
+  assert.equal(printResponse.status, 200);
+  assert.equal(printResponse.headers['Content-Type'], 'text/html; charset=utf-8');
+  assert.equal(printResponse.body, 'print:landscape');
+
+  const excelResponse = responseOf();
+  await routes.get(paths[1]).fn({}, excelResponse, { ta: '12' }, {});
+  assert.equal(excelResponse.status, 200);
+  assert.match(excelResponse.headers['Content-Type'], /spreadsheetml/);
+  assert.equal(excelResponse.body.subarray(0, 2).toString(), 'PK');
+
+  const wordResponse = responseOf();
+  await routes.get(paths[2]).fn({}, wordResponse, { ta: '12' }, {});
+  assert.equal(wordResponse.status, 200);
+  assert.match(wordResponse.headers['Content-Type'], /application\/msword/);
+  assert.equal(wordResponse.body, '<html>word</html>');
+  assert.equal(documentCalls.length, 3);
+  assert.ok(documentCalls.every(call => call[0] === 44));
+  assert.deepEqual(audits.map(audit => audit[2]), ['CETAK', 'EXPORT', 'EXPORT']);
+
+  setCanAccess(false);
+  const denied = await routes.get(paths[0]).fn(
+    { context: { scope: 'tenant', tenant: { id: 44, status: 'aktif', lifetime: 1 }, user: { id: 7 } } },
+    responseOf(), {}, {}
+  );
+  assert.equal(denied, undefined);
+  assert.equal(documentCalls.length, 3);
+});
+
+test('calendar document database errors fail closed without rendering or fallback', async () => {
+  const { routes, api } = setup();
+  let renderCalls = 0;
+  api.calendarData.document = async () => { throw Object.assign(new Error('connection failed'), { code: 'ECONNREFUSED' }); };
+  api.calendarDocuments.printHtml = () => { renderCalls++; return 'must not render'; };
+  const response = await routes.get('GET /api/kalender-akademik/cetak').fn(
+    {}, {}, { ta: '12' }, {}
+  );
+  assert.equal(response.status, 503);
+  assert.match(response.body.error, /PostgreSQL/);
+  assert.equal(renderCalls, 0);
 });
 
 test('write routes reject missing authorization and public exports require a valid prefixed tenant token', async () => {
