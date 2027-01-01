@@ -5,17 +5,23 @@ const os = require('os');
 const path = require('path');
 const { createTableSql, createIndexSql, inspectSqliteDatabase } = require('./migrate-sqlite-to-postgres');
 
-function buildSchemaSql(Database, databases) {
+function idempotentCreateSql(sql) {
+  if (/^CREATE TABLE /.test(sql)) return sql.replace(/^CREATE TABLE /, 'CREATE TABLE IF NOT EXISTS ');
+  return sql.replace(/^CREATE (UNIQUE )?INDEX /, 'CREATE $1INDEX IF NOT EXISTS ');
+}
+
+function buildSchemaSql(Database, databases, { idempotent = false } = {}) {
   const statements = ['CREATE SCHEMA IF NOT EXISTS "tenant_template";'];
   for (const { file, schema } of databases) {
     const db = new Database(file, { readonly: true, fileMustExist: true });
     try {
       const tables = inspectSqliteDatabase(db);
       for (const table of tables) {
-        statements.push(`${createTableSql(schema, table.name, table.sql, table.columns)};`);
+        const tableSql = createTableSql(schema, table.name, table.sql, table.columns);
+        statements.push(`${idempotent ? idempotentCreateSql(tableSql) : tableSql};`);
         for (const index of table.indexes) {
-          const sql = createIndexSql(schema, table.name, index);
-          if (sql) statements.push(`${sql};`);
+          const indexSql = createIndexSql(schema, table.name, index);
+          if (indexSql) statements.push(`${idempotent ? idempotentCreateSql(indexSql) : indexSql};`);
         }
       }
     } finally {
@@ -68,14 +74,24 @@ function generateSchema(appDir) {
   });
 }
 
+function generateTenantTemplateSchema(appDir) {
+  return withTemporaryAppDatabases(appDir, (_dbm, _saas, files) => {
+    const Database = require('better-sqlite3');
+    return buildSchemaSql(Database, [
+      { file: files.main, schema: 'tenant_template' }
+    ], { idempotent: true });
+  });
+}
+
 function main(argv) {
   const appDir = path.resolve(__dirname, '..');
   const outputFlag = argv.indexOf('--output');
   if (outputFlag >= 0 && !argv[outputFlag + 1]) throw new Error('--output perlu diikuti path berkas.');
+  const templateOnly = argv.includes('--tenant-template-only');
   const outputPath = outputFlag >= 0
     ? path.resolve(argv[outputFlag + 1])
-    : path.join(appDir, 'migrations', 'postgres', '000-schema.sql');
-  const sql = generateSchema(appDir);
+    : path.join(appDir, 'migrations', 'postgres', templateOnly ? '001-tenant-template.sql' : '000-schema.sql');
+  const sql = templateOnly ? generateTenantTemplateSchema(appDir) : generateSchema(appDir);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, sql, 'utf8');
   console.log(`Skema PostgreSQL ditulis ke ${path.relative(appDir, outputPath)}.`);
@@ -90,4 +106,9 @@ if (require.main === module) {
   }
 }
 
-module.exports = { buildSchemaSql, withTemporaryAppDatabases, generateSchema };
+module.exports = {
+  buildSchemaSql,
+  withTemporaryAppDatabases,
+  generateSchema,
+  generateTenantTemplateSchema
+};

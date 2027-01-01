@@ -131,6 +131,14 @@ test('generates DDL for separate control-plane and tenant schemas', () => {
     assert.match(sql, /"tenant_template"\."siswa"/);
     assert.match(sql, /LOWER\(nama\).*WHERE nama IS NOT NULL/);
     assert.doesNotMatch(sql, /INSERT INTO/);
+
+    const templateSql = schemaGenerator.buildSchemaSql(Database, [
+      { file: tenantFile, schema: 'tenant_template' }
+    ], { idempotent: true });
+    assert.match(templateSql, /^CREATE SCHEMA IF NOT EXISTS "tenant_template";/);
+    assert.match(templateSql, /CREATE TABLE IF NOT EXISTS "tenant_template"\."siswa"/);
+    assert.match(templateSql, /CREATE UNIQUE INDEX IF NOT EXISTS "uq_siswa_nama"/);
+    assert.doesNotMatch(templateSql, /"public"|DROP\s|TRUNCATE\s|DELETE\s|INSERT\s|UPDATE\s/i);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

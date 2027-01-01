@@ -164,6 +164,14 @@ SQLite baru yang disiapkan di folder sementara; perintah ini tidak membuka datab
 `tenant_template`. `postgres-db.js` dapat memprovisikan schema `tenant_<id>` dari template
 tersebut dengan tabel/index terisolasi. Generator belum menjalankan SQL terhadap server PostgreSQL.
 
+Untuk database impor yang sudah berisi `public` dan schema tenant, tetapi belum memiliki template,
+`node scripts/generate-postgres-schema.js --tenant-template-only` membuat
+`migrations/postgres/001-tenant-template.sql`. Berkas ini hanya membuat schema, tabel, dan index
+`tenant_template` yang belum ada (`IF NOT EXISTS`); tidak menyalin data, mengubah tabel yang ada,
+atau menghapus data. Tinjau berkas dan kondisi database sebelum menerapkannya secara terpisah.
+Jika template sudah ada sebagian, periksa perbedaan strukturnya terlebih dahulu karena DDL ini
+tidak memperbaiki kolom atau index yang sudah ada tetapi berbeda.
+
 Pilot domain pertama tersedia untuk Masukan & Kendala melalui `POSTGRES_FEEDBACK=1`.
 Dalam mode ini daftar, pembuatan, perubahan status/balasan, penghapusan, statistik halaman
 Masukan, dan angka dashboard dibaca/ditulis pada schema tenant PostgreSQL. Tanpa flag, semua
