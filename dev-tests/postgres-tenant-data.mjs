@@ -35,6 +35,7 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
   };
   const dbm = {
     HARI_LABEL: ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'],
+    HARI_LABEL: ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'],
     DEFAULT_HARI: [1, 2, 3, 4, 5, 6],
     DEFAULT_SESI: [
       { label: 'Jam ke-1', mulai: '07:00', selesai: '07:45', istirahat: 0 },
@@ -76,15 +77,31 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     LOKASI_DEFAULT: ['Kelas', 'Lainnya'],
     TL_JENIS: ['Konseling'],
     TL_STATUS: [{ key: 'selesai', label: 'Selesai' }],
-    FEATURES: [{ key: 'dashboard' }, { key: 'siswa' }, { key: 'kelas' }, { key: 'kategori' }],
+    FEATURES: [
+      { key: 'dashboard', label: 'Dashboard', grup: 'Utama' },
+      { key: 'siswa', label: 'Siswa', grup: 'Data' },
+      { key: 'kelas', label: 'Kelas', grup: 'Data' },
+      { key: 'kategori', label: 'Kategori', grup: 'Data' }
+    ],
     ROLES: ['admin', 'guru', 'wali_kelas'],
     ROLE_LABEL: { admin: 'Administrator', guru: 'Guru', wali_kelas: 'Wali Kelas' },
+    RESET_SCOPE: [
+      { key: 'kejadian', label: 'Riwayat kejadian' },
+      { key: 'jurnal', label: 'Jurnal' },
+      { key: 'tindak_lanjut', label: 'Tindak lanjut' },
+      { key: 'surat_log', label: 'Surat' },
+      { key: 'wa_log', label: 'WhatsApp' }
+    ],
     ACTIONS: ['view', 'write', 'delete'],
     TRASH_DAYS: 30,
     TRASH_TABEL: ['siswa', 'kelas', 'kejadian', 'kategori', 'tindak_lanjut', 'jurnal', 'bk_layanan'],
+    ORPHAN_CHECKS: [{
+      key: 'siswa_tanpa_kelas', tabel: 'siswa', label: 'Siswa tanpa kelas',
+      sql: 'SELECT s.id,s.nama FROM siswa s WHERE s.kelas_id IS NULL'
+    }],
     JENJANG: ['SMK', 'SMA'],
     DEFAULT_NAV: [{ key: 'dashboard', label: 'Dashboard', icon: 'LayoutDashboard' }],
-    BOTTOM_NAV_DEFAULT: { admin: ['dashboard'] },
+    BOTTOM_NAV_DEFAULT: { admin: ['dashboard'], guru: ['kejadian', 'absensi_guru', 'jurnal'] },
     BOTTOM_NAV_MAX: 5,
     ACTIONS: ['view', 'write', 'delete'],
     BACKUP_TABLES: [
@@ -122,7 +139,8 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
       await postgres.query(
         `INSERT INTO settings(key,value,tenant_kode) VALUES
          ('ta_aktif','1','0711'),('lokasi_list','[\"Kelas\"]','0711'),
-         ('jurnal_config','{\"auto_poin\":true}','0711')`
+         ('jurnal_config','{\"auto_poin\":true}','0711'),('portal_aktif','1','0711'),
+         ('sekolah_nama','Sekolah Uji PostgreSQL','0711'),('sekolah_alamat','Alamat Uji','0711')`
       );
       await postgres.query(
         `INSERT INTO tahun_ajaran(id,nama,tanggal_mulai,tanggal_selesai,aktif,created_at)
@@ -142,9 +160,9 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
          VALUES(21,'Terlambat','pelanggaran',10,1,1)`
       );
       await postgres.query(
-        `INSERT INTO siswa(id,nama,nis,nisn,kelas_id,gender,status,tahun_ajaran_id)
-         VALUES(31,'Siswa Satu','NIS-31','NISN-31',11,'L','aktif',1),
-               (32,'Siswa Dua','NIS-32','NISN-32',12,'P','aktif',1)`
+        `INSERT INTO siswa(id,nama,nis,nisn,kelas_id,gender,status,tahun_ajaran_id,tanggal_lahir)
+         VALUES(31,'Siswa Satu','NIS-31','NISN-31',11,'L','aktif',1,'2011-03-04'),
+               (32,'Siswa Dua','NIS-32','NISN-32',12,'P','aktif',1,'2011-05-06')`
       );
       await postgres.query(
         `INSERT INTO kejadian(siswa_id,kategori_id,judul,jenis,poin,tanggal,ta_id,semester)
@@ -179,6 +197,57 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     assert.equal(pointReport.rows.length, 1);
     assert.equal(pointReport.rows[0].nama, 'Siswa Satu');
     assert.match(pointReport.rows[0].keterangan, /Pelanggaran: Terlambat/);
+    const publicCheck = await tenantData.publicStudentCheck(tenantId, 'siswa satu', '2011-03-04');
+    assert.equal(publicCheck.ok, true, JSON.stringify(publicCheck));
+    assert.equal(publicCheck.sekolah.nama, 'Sekolah Uji PostgreSQL');
+    assert.equal(publicCheck.siswa.kelas, 'X RPL');
+    assert.equal(publicCheck.siswa.pel, 10);
+    assert.equal(publicCheck.siswa.status, 'aktif');
+    assert.equal(publicCheck.peringkat[0].nama, 'Terlambat');
+    assert.equal(publicCheck.riwayat[0].ta_nama, '2026/2027');
+    assert.equal(
+      (await tenantData.publicStudentCheck(tenantId, 'Siswa Satu', '2011-03-05')).status,
+      404
+    );
+    await tenantData.saveSettingValues(tenantId, user, { portal_aktif: '0' });
+    assert.equal(
+      (await tenantData.publicStudentCheck(tenantId, 'Siswa Satu', '2011-03-04')).status,
+      403
+    );
+    await tenantData.saveSettingValues(tenantId, user, { portal_aktif: '1' });
+    const options = await tenantData.studentOptions(tenantId, { q: 'Siswa' }, user);
+    assert.equal(options.total, 2);
+    assert.equal(options.rows[0].kelas_nama, 'X RPL');
+    const detection = await tenantData.detection(tenantId, 1, user);
+    assert.equal(detection.list[0].id, 31);
+    assert.equal(detection.list[0].level, 'kritis');
+    assert.equal(detection.riwayat.length, 1);
+    const activity = await tenantData.activityHistory(tenantId, { ta: 1 }, user);
+    assert.equal(activity.length, 1);
+    assert.equal(activity[0].sumber, 'kejadian');
+    const analytics = await tenantData.analytics(tenantId, { ta: 1 }, user);
+    assert.equal(analytics.total, 1);
+    assert.equal(analytics.byDay[6].jml, 1);
+    assert.equal(analytics.perKategori[0].label, 'Terlambat');
+    const calendar = await tenantData.disciplineCalendar(
+      tenantId, { ta: 1, bulan: '2026-08', kelas: 11 }, user
+    );
+    assert.equal(calendar.ringkas.pelanggaran, 1);
+    assert.equal(calendar.days['2026-08-01'].items[0].siswa_nama, 'Siswa Satu');
+    assert.equal(calendar.kelas[0].nama, 'X RPL');
+    const checklist = await tenantData.setupChecklist(tenantId);
+    assert.equal(checklist.total, 7);
+    assert.equal(checklist.stages.students.complete, true);
+    assert.deepEqual(await tenantData.orphanData(tenantId), []);
+    await postgres.withSchema(schema, () => postgres.query(
+      "INSERT INTO siswa(id,nama,status) VALUES(33,'Siswa Orphan','aktif')"
+    ));
+    const orphanChecks = await tenantData.orphanData(tenantId);
+    assert.equal(orphanChecks[0].rows[0].id, 33);
+    assert.equal(await tenantData.deleteOrphans(tenantId, user, [{
+      tabel: 'siswa', ids: [33, 31]
+    }]), 1);
+    assert.deepEqual(await tenantData.orphanData(tenantId), []);
     const letter = await tenantData.issueStudentLetter(
       tenantId, user, 31, 'sp1', 'A4', '127.0.0.1'
     );
@@ -245,6 +314,20 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     assert.equal(journals.rows.length, 1);
     assert.equal(journals.rows[0].siswa_nama, 'Siswa Satu');
     assert.equal(journals.lokasi[0], 'Kelas');
+    const journalId = Number((await postgres.withSchema(schema, () =>
+      postgres.query('SELECT id FROM jurnal LIMIT 1')
+    )).rows[0].id);
+    await assert.rejects(
+      () => tenantData.deleteActivityHistory(
+        tenantId, user, [{ sumber: 'jurnal', id: journalId }], { jurnal: false }
+      ),
+      error => error.statusCode === 403
+    );
+    const removedHistory = await tenantData.deleteActivityHistory(
+      tenantId, user, [{ sumber: 'jurnal', id: journalId }], { jurnal: true }, '127.0.0.1'
+    );
+    assert.equal(removedHistory.jumlah, 1);
+    assert.equal(removedHistory.ditolak, 0);
     const followUpSaved = await tenantData.saveFollowUp(tenantId, user, {
       siswa_id: 31, jenis: 'Konseling', hasil: 'Tindak lanjut uji PostgreSQL',
       tanggal: '2026-09-04 09:30', status: 'pemantauan'
@@ -534,12 +617,11 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
       }),
       /bertumpang tindih/
     );
-    await assert.rejects(
-      () => tenantData.saveYear(tenantId, user, {
-        nama: 'Salin Periodik', salin_periodik: 1
-      }),
-      error => error.statusCode === 501
-    );
+    const copiedYear = await tenantData.saveYear(tenantId, user, {
+      nama: '2028/2029', salin_periodik: 1
+    }, '127.0.0.1');
+    assert.equal(copiedYear.kenaikan.belum_aktif, true);
+    assert.equal(copiedYear.kenaikan.snapshot, 'tersimpan');
     await postgres.withSchema(schema, () => postgres.query(
       `INSERT INTO kategori(id,nama,jenis,poin,auto_key,aktif,urut)
        VALUES(99,'Absensi Alfa','pelanggaran',5,'absensi_alfa',1,99)`
@@ -589,7 +671,7 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     );
     assert.equal(deletedYear.nama, '2026/2027');
     assert.ok(deletedYear.snapshot);
-    assert.equal((await tenantData.yearList(tenantId)).rows.length, 1);
+    assert.equal((await tenantData.yearList(tenantId)).rows.length, 2);
     assert.equal(await tenantData.studentDetail(tenantId, 31), null);
     const activeYearSetting = await postgres.withSchema(schema, () =>
       postgres.query("SELECT value FROM settings WHERE key='ta_aktif'")
@@ -613,7 +695,7 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     const yearSnapshots = await postgres.withSchema(schema, () => postgres.query(
       'SELECT COUNT(*) AS count FROM tenant_backup_snapshot'
     ));
-    assert.equal(Number(yearSnapshots.rows[0].count), 2);
+    assert.equal(Number(yearSnapshots.rows[0].count), 3);
     const levelClass = await tenantData.saveClass(
       tenantId, user, { nama: 'X Teknik 1', tingkat: 'X', tahun_ajaran_id: addedYear.id }, value => value
     );
@@ -832,6 +914,39 @@ test('PostgreSQL tenant master, student reads, and transactional core writes', a
     assert.equal(matrix.target.rows.find(row => row.id === levelClass.id).terisi, 1);
     assert.equal(matrix.kalender.total, 1);
     assert.equal(matrix.kalender.rows[0].judul, 'Penilaian Uji');
+
+    await postgres.withSchema(schema, async () => {
+      await postgres.query(
+        `INSERT INTO kejadian(siswa_id,kategori_id,judul,jenis,poin,tanggal,ta_id,semester)
+         VALUES(31,21,'Catatan reset','pelanggaran',5,'2027-08-04',$1,'ganjil')`,
+        [addedYear.id]
+      );
+    });
+    const resetPreview = await tenantData.resetPreview(tenantId, addedYear.id);
+    assert.equal(resetPreview.jumlah.kejadian, 1);
+    const reset = await tenantData.resetYear(tenantId, user, addedYear.id, ['kejadian'], '127.0.0.1');
+    assert.deepEqual(reset.scopes, ['kejadian']);
+    assert.equal(reset.total, 1);
+    const resetSnapshot = await postgres.withSchema(schema, async () => {
+      const result = await postgres.query(
+        'SELECT payload FROM tenant_backup_snapshot ORDER BY id DESC LIMIT 1'
+      );
+      return result.rows[0].payload;
+    });
+    assert.ok(resetSnapshot.tabel.kejadian.some(row => row.judul === 'Catatan reset'));
+
+    const navBefore = await tenantData.mobileNavigation(tenantId);
+    assert.deepEqual(navBefore.config.admin, ['dashboard']);
+    const navSaved = await tenantData.setMobileNavigation(
+      tenantId, user, 'guru', ['dashboard', 'siswa'], '127.0.0.1'
+    );
+    assert.deepEqual(navSaved.config.guru, ['dashboard', 'siswa']);
+    const navReset = await tenantData.resetMobileNavigation(
+      tenantId, user, 'guru', '127.0.0.1'
+    );
+    assert.deepEqual(navReset.config.guru, ['kejadian', 'absensi_guru', 'jurnal']);
+    assert.ok(audits.some(row => row[2] === 'RESET'));
+    assert.ok(audits.some(row => row[3] === 'nav_mobile'));
   } finally {
     await postgres.close();
   }

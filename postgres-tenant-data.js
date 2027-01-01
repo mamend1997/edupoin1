@@ -790,16 +790,192 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     }));
   }
 
+  async function yearPromotionPreview(tenantId, fromId, toId) {
+    return inTenant(tenantId, async () => {
+      const sourceId = Number(fromId) || 0;
+      const targetId = Number(toId) || null;
+      if (!sourceId) throw new Error('Tahun pelajaran asal belum dipilih.');
+      const [settingsRow, sourceYear, classes] = await Promise.all([
+        settings(tenantId),
+        postgres.query('SELECT id FROM tahun_ajaran WHERE id=$1', [sourceId]),
+        postgres.query('SELECT id,nama,tingkat,urut FROM kelas WHERE tahun_ajaran_id=$1 ORDER BY urut,tingkat,nama', [sourceId])
+      ]);
+      if (!sourceYear.rows.length) {
+        const error = new Error('Tahun pelajaran asal tidak ditemukan.');
+        error.statusCode = 404;
+        throw error;
+      }
+      const levels = levelConfigOf(settingsRow).list;
+      let naik = 0, lulus = 0, kelasBaru = 0, dilewati = 0;
+      const plan = [];
+      for (const row of classes.rows) {
+        const index = levels.findIndex(level =>
+          clean(level).toLowerCase() === clean(row.tingkat).toLowerCase());
+        const count = await postgres.query(
+          "SELECT COUNT(*) AS jumlah FROM siswa WHERE kelas_id=$1 AND status='aktif'", [Number(row.id)]
+        );
+        const students = Number(count.rows[0].jumlah) || 0;
+        if (index < 0) {
+          dilewati += students;
+          plan.push({ kelas: row.nama, tingkat: row.tingkat, ke: '-', siswa: students, aksi: 'dilewati' });
+        } else if (index === levels.length - 1) {
+          lulus += students;
+          plan.push({ kelas: row.nama, tingkat: row.tingkat, ke: 'Lulus / Nonaktif', siswa: students, aksi: 'lulus' });
+        } else {
+          naik += students;
+          kelasBaru++;
+          plan.push({ kelas: row.nama, tingkat: row.tingkat, ke: levels[index + 1], siswa: students, aksi: 'naik' });
+        }
+      }
+      return { prevTaId: sourceId, newTaId: targetId, levels, naik, lulus, kelasBaru, dilewati, plan };
+    });
+  }
+
+  async function runPromotionInTransaction(tenantId, user, sourceId, targetId, transferStudents, ip) {
+    const fromId = Number(sourceId) || 0, toId = Number(targetId) || 0;
+    if (!fromId || !toId || fromId === toId) throw new Error('Tahun pelajaran asal dan tujuan tidak valid.');
+    const [fromYear, toYear] = await Promise.all([
+      postgres.query('SELECT * FROM tahun_ajaran WHERE id=$1 FOR UPDATE', [fromId]),
+      postgres.query('SELECT * FROM tahun_ajaran WHERE id=$1 FOR UPDATE', [toId])
+    ]);
+    if (!fromYear.rows.length || !toYear.rows.length) {
+      const error = new Error('Tahun pelajaran asal atau tujuan tidak ditemukan.');
+      error.statusCode = 404;
+      throw error;
+    }
+    await postgres.query('UPDATE kelas SET tahun_ajaran_id=$1 WHERE tahun_ajaran_id IS NULL', [fromId]);
+    const classes = await postgres.query(
+      'SELECT * FROM kelas WHERE tahun_ajaran_id=$1 ORDER BY urut,tingkat,nama FOR UPDATE', [fromId]
+    );
+    const sourceClasses = classes.rows;
+    const classIds = sourceClasses.map(row => Number(row.id));
+    const activeStudents = classIds.length ? await postgres.query(
+      "SELECT * FROM siswa WHERE kelas_id=ANY($1::bigint[]) AND status='aktif' ORDER BY id FOR UPDATE",
+      [classIds]
+    ) : { rows: [] };
+    const studentByClass = new Map(sourceClasses.map(row => [Number(row.id), []]));
+    for (const student of activeStudents.rows) {
+      const list = studentByClass.get(Number(student.kelas_id));
+      if (list) list.push(student);
+    }
+    const levels = levelConfigOf(await settings(tenantId)).list;
+    const plans = [];
+    for (const row of sourceClasses) {
+      const index = levels.findIndex(level =>
+        clean(level).toLowerCase() === clean(row.tingkat).toLowerCase());
+      if (index < 0 || index === levels.length - 1) {
+        plans.push({ source: row, index, students: studentByClass.get(Number(row.id)) || [], target: null });
+        continue;
+      }
+      const nextLevel = levels[index + 1];
+      const nextName = typeof dbm.gantiTingkatNama === 'function'
+        ? dbm.gantiTingkatNama(row.nama, row.tingkat, nextLevel) : row.nama;
+      const found = await postgres.query(
+        `SELECT * FROM kelas WHERE tahun_ajaran_id=$1 AND lower(tingkat)=lower($2)
+         AND lower(nama)=lower($3) LIMIT 1 FOR UPDATE`,
+        [toId, nextLevel, nextName]
+      );
+      plans.push({
+        source: row, index, nextLevel, nextName,
+        students: studentByClass.get(Number(row.id)) || [],
+        target: found.rows[0] || null
+      });
+    }
+    const oldStudentIds = activeStudents.rows.map(row => Number(row.id));
+    const history = oldStudentIds.length ? await postgres.query(
+      'SELECT * FROM siswa_kelas WHERE siswa_id=ANY($1::bigint[]) AND ta_id=ANY($2::bigint[]) ORDER BY id',
+      [oldStudentIds, [fromId, toId]]
+    ) : { rows: [] };
+    await postgres.query(
+      `CREATE TABLE IF NOT EXISTS tenant_backup_snapshot (
+         id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+         created_at TEXT NOT NULL,
+         payload JSONB NOT NULL
+       )`
+    );
+    const snapshot = {
+      jenis: 'kenaikan-kelas', tenant_id: tenantId, dari: fromYear.rows[0], ke: toYear.rows[0],
+      kelas: sourceClasses, siswa: activeStudents.rows, siswa_kelas: history.rows
+    };
+    await postgres.query(
+      'INSERT INTO tenant_backup_snapshot(created_at,payload) VALUES($1,$2::jsonb)',
+      [now(), JSON.stringify(snapshot)]
+    );
+    await postgres.query(
+      `DELETE FROM tenant_backup_snapshot WHERE id NOT IN
+       (SELECT id FROM tenant_backup_snapshot ORDER BY id DESC LIMIT 3)`
+    );
+
+    const summary = {
+      prevTaId: fromId, newTaId: toId, ta: toYear.rows[0].nama,
+      naik: 0, lulus: 0, kelasBaru: 0, dilewati: 0
+    };
+    for (const plan of plans) {
+      if (plan.index < 0) {
+        summary.dilewati++;
+        continue;
+      }
+      if (plan.index === levels.length - 1) {
+        if (!transferStudents) continue;
+        for (const student of plan.students) {
+          await postgres.query("UPDATE siswa SET status='lulus' WHERE id=$1", [Number(student.id)]);
+          await postgres.query(
+            `INSERT INTO siswa_kelas(siswa_id,kelas_id,ta_id,created_at) VALUES($1,$2,$3,$4)
+             ON CONFLICT(siswa_id,ta_id) DO UPDATE SET kelas_id=EXCLUDED.kelas_id`,
+            [Number(student.id), Number(plan.source.id), fromId, now()]
+          );
+          summary.lulus++;
+        }
+        continue;
+      }
+      let target = plan.target;
+      if (!target) {
+        const inserted = await postgres.query(
+          `INSERT INTO kelas(nama,tingkat,jurusan,wali_id,urut,created_at,tahun_ajaran_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+          [plan.nextName, plan.nextLevel, plan.source.jurusan || '',
+            plan.source.wali_id || null, Number(plan.source.urut) || 0, now(), toId]
+        );
+        target = inserted.rows[0];
+        summary.kelasBaru++;
+      }
+      if (!transferStudents) continue;
+      for (const student of plan.students) {
+        await postgres.query(
+          `INSERT INTO siswa_kelas(siswa_id,kelas_id,ta_id,created_at) VALUES($1,$2,$3,$4)
+           ON CONFLICT(siswa_id,ta_id) DO UPDATE SET kelas_id=EXCLUDED.kelas_id`,
+          [Number(student.id), Number(plan.source.id), fromId, now()]
+        );
+        await postgres.query(
+          "UPDATE siswa SET kelas_id=$1,status='aktif',tahun_ajaran_id=$2 WHERE id=$3",
+          [Number(target.id), toId, Number(student.id)]
+        );
+        await postgres.query(
+          `INSERT INTO siswa_kelas(siswa_id,kelas_id,ta_id,created_at) VALUES($1,$2,$3,$4)
+           ON CONFLICT(siswa_id,ta_id) DO UPDATE SET kelas_id=EXCLUDED.kelas_id`,
+          [Number(student.id), Number(target.id), toId, now()]
+        );
+        summary.naik++;
+      }
+    }
+    await identity.recordTenantAudit(
+      tenantId, user, 'KENAIKAN KELAS', 'siswa',
+      `${toYear.rows[0].nama}: ${summary.naik} siswa naik tingkat, ${summary.lulus} siswa lulus, ${summary.kelasBaru} kelas baru`,
+      ip || ''
+    );
+    return { ...summary, snapshot: 'tersimpan', belum_aktif: !transferStudents };
+  }
+
+  async function promoteYear(tenantId, user, fromId, toId, ip = '') {
+    return inTenant(tenantId, () => postgres.transaction(async () =>
+      runPromotionInTransaction(tenantId, user, fromId, toId, true, ip)));
+  }
+
   async function saveYear(tenantId, user, data = {}, ip = '') {
     const name = clean(data.nama);
     if (!name) throw new Error('Nama tahun pelajaran wajib diisi.');
     const copy = data.salin_periodik === true || data.salin_periodik === 1
       || data.salin_periodik === '1' || data.salin_periodik === 'on';
-    if (copy) {
-      const error = new Error('Salin periodik dan kenaikan kelas belum dialihkan ke PostgreSQL; perubahan dibatalkan.');
-      error.statusCode = 501;
-      throw error;
-    }
     const start = clean(data.tanggal_mulai).slice(0, 10);
     const end = clean(data.tanggal_selesai).slice(0, 10);
     if (start && end && start >= end) {
@@ -826,6 +1002,14 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
         }
       }
       let yearId = id;
+      let previousYearId = 0;
+      let kenaikan = null;
+      if (!id) {
+        const previous = await postgres.query(
+          'SELECT id FROM tahun_ajaran WHERE aktif=1 ORDER BY id DESC LIMIT 1 FOR UPDATE'
+        );
+        previousYearId = Number(previous.rows[0] && previous.rows[0].id) || 0;
+      }
       if (id) {
         const current = await postgres.query('SELECT id FROM tahun_ajaran WHERE id=$1 FOR UPDATE', [id]);
         if (!current.rows.length) {
@@ -844,6 +1028,12 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
           [name, start, end, active ? 1 : 0, now()]
         );
         yearId = Number(inserted.rows[0].id);
+        if (copy && previousYearId && previousYearId !== yearId) {
+          const copied = await runPromotionInTransaction(
+            tenantId, user, previousYearId, yearId, active, ip
+          );
+          kenaikan = copied;
+        }
       }
       if (active && yearId) {
         await postgres.query('UPDATE tahun_ajaran SET aktif=0 WHERE id<>$1', [yearId]);
@@ -868,10 +1058,12 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
         }
       }
       await identity.recordTenantAudit(
-        tenantId, user, 'UBAH', 'pengaturan', `Menyimpan tahun pelajaran ${name}`, ip
+        tenantId, user, 'UBAH', 'pengaturan',
+        `Menyimpan tahun pelajaran ${name}` + (copy ? ' (salin periodik + kenaikan kelas)' : ''),
+        ip
       );
       const result = await postgres.query('SELECT * FROM tahun_ajaran ORDER BY id DESC');
-      return { ok: true, rows: result.rows, id: yearId, kenaikan: null };
+      return { ok: true, rows: result.rows, id: yearId, kenaikan };
     }));
   }
 
@@ -2012,12 +2204,444 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     };
   }
 
+  function hasRole(user, role) {
+    return typeof dbm.userRoleList === 'function'
+      ? dbm.userRoleList(user).includes(role) : user.role === role;
+  }
+
+  async function studentOptions(tenantId, filters = {}, user = {}) {
+    const keyword = clean(filters.q).toLowerCase();
+    const all = Boolean(filters.all);
+    const args = [];
+    const where = ["COALESCE(s.status,'aktif')='aktif'"];
+    if (filters.kelasId) {
+      args.push(Number(filters.kelasId));
+      where.push(`s.kelas_id=$${args.length}`);
+    }
+    if (keyword) {
+      args.push(`%${keyword}%`);
+      where.push(`(lower(s.nama) LIKE $${args.length}
+        OR lower(COALESCE(s.nis,'')) LIKE $${args.length}
+        OR lower(COALESCE(s.nisn,'')) LIKE $${args.length}
+        OR lower(COALESCE(k.nama,'')) LIKE $${args.length})`);
+    }
+    if (hasRole(user, 'wali_kelas') && !all) {
+      args.push(Number(user.id));
+      where.push(`k.wali_id=$${args.length}`);
+    }
+    const limit = Math.max(1, Math.min(1000, Number(filters.limit) || 600));
+    const result = await inTenant(tenantId, () => postgres.query(
+      `SELECT s.id,s.nama,s.nis,s.nisn,s.parent_phone,s.kelas_id,k.nama AS kelas_nama
+       FROM siswa s LEFT JOIN kelas k ON k.id=s.kelas_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY k.urut,k.nama,s.nama${all ? '' : ` LIMIT ${limit}`}`,
+      args
+    ));
+    return { rows: result.rows, total: result.rows.length, q: keyword };
+  }
+
+  async function detection(tenantId, requestedYear, user = {}) {
+    const year = await resolveYear(tenantId, requestedYear);
+    const settingsRow = year.settings;
+    const dini = {
+      hari: 14, siaga: 20, waspada: 40, aktif: 1,
+      ...parseJson(settingsRow.dini_config, {})
+    };
+    const yearId = year.selected ? Number(year.selected.id) : null;
+    const studentsList = await students(tenantId, {
+      ta: yearId, statusSiswa: 'aktif'
+    }, user);
+    const points = await inTenant(tenantId, () => postgres.query(
+      `SELECT siswa_id,SUM(poin) AS poin,COUNT(*) AS jml,MAX(tanggal) AS terakhir
+       FROM kejadian WHERE jenis='pelanggaran' AND ($1::bigint IS NULL OR ta_id=$1)
+       GROUP BY siswa_id`,
+      [yearId]
+    ));
+    const byStudent = new Map(points.rows.map(row => [Number(row.siswa_id), row]));
+    const list = studentsList.rows.map(student => {
+      const row = byStudent.get(Number(student.id));
+      const pointsTotal = Number(row && row.poin) || 0;
+      let level = '';
+      if (['Waspada', 'Siaga', 'Kritis'].includes(student.status.label)) {
+        level = student.status.label.toLowerCase();
+      } else if (pointsTotal >= Number(dini.waspada)) {
+        level = 'waspada';
+      } else if (pointsTotal >= Number(dini.siaga)) {
+        level = 'siaga';
+      }
+      return level ? {
+        ...student, poinTa: pointsTotal, jmlTa: Number(row && row.jml) || 0,
+        terakhir: row ? row.terakhir : null, level
+      } : null;
+    }).filter(Boolean).sort((left, right) => right.poinTa - left.poinTa);
+    const args = [yearId];
+    let scope = '';
+    if (hasRole(user, 'wali_kelas')) {
+      args.push(Number(user.id));
+      scope = ` AND k.wali_id=$${args.length}`;
+    }
+    const history = await inTenant(tenantId, () => postgres.query(
+      `SELECT e.*,s.nama AS siswa_nama,k.nama AS kelas_nama,kat.nama AS kategori_nama
+       FROM kejadian e JOIN siswa s ON s.id=e.siswa_id
+       LEFT JOIN kelas k ON k.id=s.kelas_id LEFT JOIN kategori kat ON kat.id=e.kategori_id
+       WHERE e.jenis='pelanggaran' AND e.ta_id IS NOT DISTINCT FROM $1::bigint${scope}
+       ORDER BY e.tanggal DESC,e.id DESC LIMIT 100`,
+      args
+    ));
+    return { dini, list, riwayat: history.rows, total: list.length, selectedYear: year.selected };
+  }
+
+  async function activityHistory(tenantId, filters = {}, user = {}) {
+    const year = await resolveYear(tenantId, filters.ta);
+    const yearId = year.selected ? Number(year.selected.id) : null;
+    const limit = Math.max(1, Math.min(500, Number(filters.limit) || 150));
+    const args = [yearId, limit];
+    let scope = '';
+    if (hasRole(user, 'wali_kelas')) {
+      args.splice(1, 0, Number(user.id));
+      scope = ' AND k.wali_id=$2';
+    }
+    const limitParam = `$${args.length}`;
+    const result = await inTenant(tenantId, () => postgres.query(
+      `SELECT * FROM (
+         SELECT j.id,'jurnal' AS sumber,j.tanggal,j.jam,j.jenis,j.poin,j.lokasi,j.keterangan,
+           j.created_at,COALESCE(j.petugas,u.nama,'-') AS pelapor,
+           COALESCE(j.petugas_role,u.role,'') AS pelapor_role,
+           s.nama AS siswa_nama,s.id AS siswa_id,k.nama AS kelas_nama,kat.nama AS kategori_nama
+         FROM jurnal j LEFT JOIN siswa s ON s.id=j.siswa_id
+         LEFT JOIN kelas k ON k.id=s.kelas_id LEFT JOIN kategori kat ON kat.id=j.kategori_id
+         LEFT JOIN users u ON u.id=j.petugas_id
+         WHERE ($1::bigint IS NULL OR j.ta_id=$1)${scope}
+         UNION ALL
+         SELECT e.id,'kejadian' AS sumber,e.tanggal,COALESCE(e.jam,'') AS jam,e.jenis,e.poin,e.lokasi,e.keterangan,
+           e.created_at,COALESCE(e.oleh_nama,u.nama,'-') AS pelapor,
+           COALESCE(u.role,'') AS pelapor_role,
+           s.nama AS siswa_nama,s.id AS siswa_id,k.nama AS kelas_nama,kat.nama AS kategori_nama
+         FROM kejadian e JOIN siswa s ON s.id=e.siswa_id
+         LEFT JOIN kelas k ON k.id=s.kelas_id LEFT JOIN kategori kat ON kat.id=e.kategori_id
+         LEFT JOIN users u ON u.id=e.oleh
+         WHERE NOT EXISTS (SELECT 1 FROM jurnal jj WHERE jj.kejadian_id=e.id)
+           AND ($1::bigint IS NULL OR e.ta_id=$1)${scope}
+       ) activity
+       ORDER BY created_at DESC,tanggal DESC,id DESC LIMIT ${limitParam}`,
+      args
+    ));
+    return result.rows;
+  }
+
+  async function deleteActivityHistory(tenantId, user, items, permissions, ip = '') {
+    const selected = (Array.isArray(items) ? items : [])
+      .map(item => ({ source: clean(item.sumber), id: Number(item.id) }))
+      .filter(item => Number.isSafeInteger(item.id) && item.id > 0
+        && ['kejadian', 'jurnal'].includes(item.source));
+    if (!selected.length) throw new Error('Pilih minimal satu riwayat terlebih dahulu.');
+    return inTenant(tenantId, () => postgres.transaction(async () => {
+      let deleted = 0;
+      let denied = 0;
+      for (const item of selected) {
+        const canDelete = item.source === 'kejadian'
+          ? Boolean(permissions && permissions.kejadian)
+          : Boolean(permissions && permissions.jurnal);
+        if (!canDelete) { denied++; continue; }
+        const isIncident = item.source === 'kejadian';
+        const result = await postgres.query(
+          `SELECT row_data.*,s.nama AS siswa_nama,s.kelas_id
+           FROM (SELECT * FROM ${isIncident ? 'kejadian' : 'jurnal'} WHERE id=$1) row_data
+           LEFT JOIN siswa s ON s.id=row_data.siswa_id`,
+          [item.id]
+        );
+        const row = result.rows[0];
+        if (!row) continue;
+        if (hasRole(user, 'wali_kelas') && row.kelas_id) {
+          const owner = await postgres.query(
+            'SELECT 1 FROM kelas WHERE id=$1 AND wali_id=$2',
+            [Number(row.kelas_id), Number(user.id)]
+          );
+          if (!owner.rows.length) { denied++; continue; }
+        }
+        await addTrashRecord(user, item.source, row,
+          `${row.siswa_nama || '-'} — ${row.judul || row.keterangan || item.source}`);
+        const removed = await postgres.query(
+          `DELETE FROM ${isIncident ? 'kejadian' : 'jurnal'} WHERE id=$1 RETURNING id`,
+          [item.id]
+        );
+        deleted += removed.rows.length;
+      }
+      if (!deleted && denied) {
+        throw Object.assign(new Error('Role Anda tidak berhak menghapus riwayat yang dipilih.'), { statusCode: 403 });
+      }
+      if (deleted) {
+        await identity.recordTenantAudit(tenantId, user, 'HAPUS', 'riwayat',
+          `Hapus ${deleted} riwayat aktivitas → Kotak Sampah`, ip);
+      }
+      return {
+        ok: true, jumlah: deleted, ditolak: denied,
+        pesan: `${deleted} riwayat dipindahkan ke Kotak Sampah${denied
+          ? `, ${denied} dilewati (tidak berhak)` : ''}.`
+      };
+    }));
+  }
+
+  async function analytics(tenantId, filters = {}, user = {}) {
+    const year = await resolveYear(tenantId, filters.ta);
+    const yearId = year.selected ? Number(year.selected.id) : null;
+    const semester = ['ganjil', 'genap'].includes(filters.semester) ? filters.semester : null;
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(String(filters.from || '')) ? filters.from : null;
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(String(filters.to || '')) ? filters.to : null;
+    const args = [yearId, semester, from, to];
+    let scope = '';
+    if (hasRole(user, 'wali_kelas')) {
+      args.push(Number(user.id));
+      scope = ` AND k.wali_id=$${args.length}`;
+    }
+    const result = await inTenant(tenantId, () => postgres.query(
+      `SELECT e.tanggal,e.jam,e.lokasi,e.poin,COALESCE(kat.nama,e.judul) AS kategori
+       FROM kejadian e JOIN siswa s ON s.id=e.siswa_id
+       LEFT JOIN kelas k ON k.id=s.kelas_id LEFT JOIN kategori kat ON kat.id=e.kategori_id
+       WHERE e.jenis='pelanggaran' AND ($1::bigint IS NULL OR e.ta_id=$1)
+         AND ($2::text IS NULL OR e.semester=$2) AND ($3::text IS NULL OR e.tanggal >= $3)
+         AND ($4::text IS NULL OR e.tanggal <= $4)${scope}`,
+      args
+    ));
+    const rows = result.rows;
+    const days = (dbm.HARI_LABEL || ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'])
+      .map(label => ({ label, jml: 0, poin: 0 }));
+    const byHour = {};
+    const byLocation = {};
+    const byCategory = {};
+    for (const row of rows) {
+      const date = String(row.tanggal || '').slice(0, 10);
+      const dayNumber = /^\d{4}-\d{2}-\d{2}$/.test(date)
+        ? new Date(`${date}T00:00:00Z`).getUTCDay() : -1;
+      if (dayNumber >= 0 && days[dayNumber]) {
+        days[dayNumber].jml++;
+        days[dayNumber].poin += Number(row.poin) || 0;
+      }
+      const hourText = String(row.jam || '').slice(0, 2);
+      const hour = /^\d{2}$/.test(hourText) ? Number(hourText) : null;
+      if (hour !== null) {
+        byHour[hour] = byHour[hour] || { hour, jml: 0, poin: 0 };
+        byHour[hour].jml++;
+        byHour[hour].poin += Number(row.poin) || 0;
+      }
+      const location = String(row.lokasi || '').trim() || 'Tidak dicatat';
+      byLocation[location] = byLocation[location] || { label: location, jml: 0, poin: 0 };
+      byLocation[location].jml++;
+      byLocation[location].poin += Number(row.poin) || 0;
+      const category = row.kategori || 'Lainnya';
+      byCategory[category] = byCategory[category] || { label: category, jml: 0, poin: 0 };
+      byCategory[category].jml++;
+      byCategory[category].poin += Number(row.poin) || 0;
+    }
+    const hours = [];
+    for (let hour = 6; hour <= 18; hour++) {
+      hours.push(byHour[hour] || { hour, jml: 0, poin: 0 });
+    }
+    const top = (list, count) => [...list]
+      .sort((left, right) => right.jml - left.jml || right.poin - left.poin)
+      .slice(0, count);
+    const locations = Object.values(byLocation);
+    return {
+      total: rows.length, byDay: days, byHour: hours,
+      byLokasi: top(locations, 8), perKategori: top(Object.values(byCategory), 8),
+      jamRawan: top(hours.filter(row => row.jml), 3),
+      hariRawan: top(days.filter(row => row.jml), 3),
+      lokasiRawan: top(locations, 3),
+      tanpaJam: rows.filter(row => !row.jam).length,
+      tanpaLokasi: rows.filter(row => !String(row.lokasi || '').trim()).length,
+      selectedYear: year.selected, semester: semester || ''
+    };
+  }
+
+  async function disciplineCalendar(tenantId, filters = {}, user = {}) {
+    const year = await resolveYear(tenantId, filters.ta);
+    const yearId = year.selected ? Number(year.selected.id) : null;
+    const month = /^\d{4}-\d{2}$/.test(String(filters.bulan || ''))
+      ? String(filters.bulan) : today().slice(0, 7);
+    const [yearNumber, monthNumber] = month.split('-').map(Number);
+    const from = `${month}-01`;
+    const to = new Date(Date.UTC(yearNumber, monthNumber, 0)).toISOString().slice(0, 10);
+    const args = [from, to, yearId,
+      ['ganjil', 'genap'].includes(filters.semester) ? filters.semester : null,
+      Number(filters.kelas) || null];
+    let scope = '';
+    if (hasRole(user, 'wali_kelas')) {
+      args.push(Number(user.id));
+      scope = ` AND k.wali_id=$${args.length}`;
+    }
+    const [events, classes] = await Promise.all([
+      inTenant(tenantId, () => postgres.query(
+        `SELECT e.id,e.tanggal,e.jenis,e.poin,e.judul,e.jam,e.lokasi,e.keterangan,
+           s.id AS siswa_id,s.nama AS siswa_nama,k.nama AS kelas_nama
+         FROM kejadian e JOIN siswa s ON s.id=e.siswa_id
+         LEFT JOIN kelas k ON k.id=s.kelas_id
+         WHERE e.tanggal >= $1 AND e.tanggal <= $2
+           AND ($3::bigint IS NULL OR e.ta_id=$3)
+           AND ($4::text IS NULL OR e.semester=$4)
+           AND ($5::bigint IS NULL OR s.kelas_id=$5)${scope}
+         ORDER BY e.tanggal,e.jam,e.id`,
+        args
+      )),
+      classesFor(tenantId, yearId)
+    ]);
+    const days = {};
+    for (const row of events.rows) {
+      const date = String(row.tanggal || '').slice(0, 10);
+      const day = days[date] || (days[date] = {
+        tanggal: date, pel: 0, pres: 0, poinPel: 0, poinPres: 0, jml: 0, items: []
+      });
+      if (row.jenis === 'prestasi') {
+        day.pres++;
+        day.poinPres += Number(row.poin) || 0;
+      } else {
+        day.pel++;
+        day.poinPel += Number(row.poin) || 0;
+      }
+      day.jml++;
+      if (day.items.length < 40) day.items.push(row);
+    }
+    const visibleClasses = hasRole(user, 'wali_kelas')
+      ? classes.filter(row => Number(row.wali_id) === Number(user.id)) : classes;
+    return {
+      bulan: month, dari: from, sampai: to, days,
+      ringkas: {
+        hari: Object.keys(days).length,
+        pelanggaran: events.rows.filter(row => row.jenis !== 'prestasi').length,
+        prestasi: events.rows.filter(row => row.jenis === 'prestasi').length,
+        poin: events.rows.reduce((sum, row) =>
+          sum + (row.jenis === 'prestasi' ? 0 : Number(row.poin) || 0), 0)
+      },
+      maxPel: Math.max(0, ...Object.values(days).map(day => day.pel)),
+      selectedYear: year.selected,
+      kelas: visibleClasses.map(row => ({ id: Number(row.id), nama: row.nama }))
+    };
+  }
+
+  async function setupChecklist(tenantId) {
+    const [values, year] = await Promise.all([settings(tenantId), resolveYear(tenantId)]);
+    const activeYear = year.selected && Number(year.selected.aktif) === 1 ? year.selected : null;
+    const [counts, accounts] = await Promise.all([
+      inTenant(tenantId, async () => postgres.query(
+        `SELECT
+          (SELECT COUNT(*) FROM siswa WHERE lower(COALESCE(status,'aktif'))='aktif') AS students,
+          (SELECT COUNT(*) FROM kelas) AS classes,
+          (SELECT COUNT(*) FROM kategori WHERE aktif=1) AS categories,
+          (SELECT COUNT(*) FROM jadwal WHERE ta_id=$1) AS slots`,
+        [activeYear ? Number(activeYear.id) : null]
+      )),
+      inTenant(tenantId, () => postgres.query('SELECT role,roles FROM users WHERE aktif=1'))
+    ]);
+    const schoolName = clean(values.sekolah_nama);
+    const profileFields = [
+      ['sekolah_nama', 'Nama sekolah'], ['sekolah_npsn', 'NPSN'],
+      ['sekolah_bentuk', 'Bentuk pendidikan'], ['sekolah_status', 'Status sekolah'],
+      ['print_tempat', 'Tempat pada tanggal cetak'], ['sekolah_telp', 'No. telepon'],
+      ['sekolah_email', 'Email'], ['sekolah_website', 'Website'],
+      ['sekolah_alamat', 'Alamat lengkap'], ['logo', 'Logo sekolah'],
+      ['kepala_nama', 'Nama kepala sekolah'], ['kepala_nip', 'NIP kepala sekolah'],
+      ['bendahara_nama', 'Nama bendahara'], ['bendahara_nip', 'NIP bendahara'],
+      ['wakasek_jabatan', 'Jabatan wakasek'], ['wakasek_nama', 'Nama wakasek'],
+      ['wakasek_nip', 'NIP wakasek']
+    ];
+    const missing = profileFields.filter(([key]) => !clean(values[key])).map(([, label]) => label);
+    const number = key => Number(counts.rows[0][key]) || 0;
+    const staff = accounts.rows.filter(account =>
+      dbm.userRoleList(account).some(role => role !== 'admin')
+    ).length;
+    const stages = {
+      profile: {
+        complete: missing.length === 0,
+        detail: missing.length ? `Belum lengkap: ${missing.join(', ')}.`
+          : `Semua ${profileFields.length} field profil sekolah sudah dilengkapi (${schoolName}).`
+      },
+      year: {
+        complete: !!activeYear,
+        detail: activeYear ? `Tahun aktif: ${activeYear.nama}` : 'Belum ada tahun pelajaran aktif.'
+      },
+      classes: {
+        complete: number('classes') > 0,
+        detail: number('classes') ? `${number('classes')} kelas sudah dibuat.` : 'Belum ada kelas.'
+      },
+      staff: {
+        complete: staff > 0,
+        detail: staff ? `${staff} akun guru/pegawai aktif.`
+          : 'Belum ada akun guru/pegawai selain administrator.'
+      },
+      students: {
+        complete: number('students') > 0,
+        detail: number('students') ? `${number('students')} siswa aktif terdaftar.` : 'Belum ada siswa aktif.'
+      },
+      categories: {
+        complete: number('categories') > 0,
+        detail: number('categories') ? `${number('categories')} kategori poin aktif tersedia.`
+          : 'Belum ada kategori poin aktif.'
+      },
+      schedule: {
+        complete: number('slots') > 0,
+        detail: number('slots') ? `${number('slots')} slot jadwal pada tahun aktif.`
+          : 'Belum ada slot jadwal pada tahun aktif.'
+      }
+    };
+    const total = Object.keys(stages).length;
+    const completed = Object.values(stages).filter(stage => stage.complete).length;
+    return { stages, completed, total, percent: Math.round(completed / total * 100) };
+  }
+
+  async function orphanData(tenantId) {
+    const checks = dbm.ORPHAN_CHECKS || [];
+    const rows = await inTenant(tenantId, async () => Promise.all(checks.map(async check => {
+      const result = await postgres.query(check.sql);
+      return {
+        key: check.key, tabel: check.tabel, label: check.label,
+        jumlah: result.rows.length, rows: result.rows.slice(0, 200)
+      };
+    })));
+    return rows.filter(check => check.jumlah > 0);
+  }
+
+  async function deleteOrphans(tenantId, user, items, ip = '') {
+    const checks = dbm.ORPHAN_CHECKS || [];
+    const selected = (Array.isArray(items) ? items : []).map(item => ({
+      table: clean(item.tabel),
+      ids: [...new Set((Array.isArray(item.ids) ? item.ids : []).map(Number)
+        .filter(id => Number.isSafeInteger(id) && id > 0))]
+    })).filter(item => item.ids.length);
+    if (!selected.length) return 0;
+    const allowedTables = new Set(checks.map(check => check.tabel));
+    if (selected.some(item => !allowedTables.has(item.table))) throw new Error('Tabel tidak diizinkan.');
+    const total = await inTenant(tenantId, () => postgres.transaction(async () => {
+      let deleted = 0;
+      for (const item of selected) {
+        const orphanIds = new Set();
+        for (const check of checks.filter(entry => entry.tabel === item.table)) {
+          const candidates = await postgres.query(
+            `SELECT orphan_rows.id FROM (${check.sql}) AS orphan_rows
+             WHERE orphan_rows.id=ANY($1::bigint[])`,
+            [item.ids]
+          );
+          for (const row of candidates.rows) orphanIds.add(Number(row.id));
+        }
+        const ids = [...orphanIds];
+        if (!ids.length) continue;
+        const table = `"${item.table}"`;
+        const result = await postgres.query(`DELETE FROM ${table} WHERE id=ANY($1::bigint[]) RETURNING id`, [ids]);
+        deleted += result.rows.length;
+      }
+      return deleted;
+    }));
+    if (total) {
+      await identity.recordTenantAudit(tenantId, user, 'BERSIHKAN', 'audit-data',
+        `Menghapus ${total} baris data menggantung`, ip);
+    }
+    return total;
+  }
+
   async function dashboard(tenantId, filters = {}, user = {}) {
     const selected = await resolveYear(tenantId, filters.ta);
     const semester = ['ganjil', 'genap'].includes(filters.semester) ? filters.semester : '';
     const [current, annual, classes, values] = await Promise.all([
-      students(tenantId, { ta: selected.selected && selected.selected.id, semester }, user),
-      students(tenantId, { ta: selected.selected && selected.selected.id }, user),
+      students(tenantId, { ta: selected.selected && selected.selected.id, semester, statusSiswa: 'aktif' }, user),
+      students(tenantId, { ta: selected.selected && selected.selected.id, statusSiswa: 'aktif' }, user),
       classesFor(tenantId, selected.selected && selected.selected.id),
       settings(tenantId)
     ]);
@@ -2027,6 +2651,7 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     }));
     const dini = { hari: 14, siaga: 20, waspada: 40, aktif: 1, ...parseJson(values.dini_config, {}) };
     const yearId = selected.selected ? Number(selected.selected.id) : null;
+    const dashboardPermissions = await permissionsFor(tenantId, user);
     const eligibleClasses = user.role === 'wali_kelas'
       ? classes.filter(row => Number(row.wali_id) === Number(user.id)) : classes;
     const events = await inTenant(tenantId, async () => {
@@ -2063,7 +2688,8 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
       const followup = await postgres.query(
         'SELECT status,COUNT(*) AS jumlah FROM tindak_lanjut GROUP BY status'
       );
-      const feedback = dbm.can && dbm.can(user, 'feedback_admin', 'view')
+      const feedback = dashboardPermissions.feedback_admin
+        && dashboardPermissions.feedback_admin.view
         ? await postgres.query("SELECT COUNT(*) AS jumlah FROM feedback WHERE status='baru'")
         : { rows: [{ jumlah: 0 }] };
       const storage = await postgres.query(
@@ -3185,6 +3811,86 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     };
   }
 
+  async function waStudents(tenantId, requestedIds) {
+    const ids = [...new Set((Array.isArray(requestedIds) ? requestedIds : [])
+      .map(value => Number(value)).filter(value => Number.isSafeInteger(value) && value > 0))];
+    if (!ids.length) return [];
+    const values = await settings(tenantId);
+    const result = await inTenant(tenantId, () => postgres.query(
+      `SELECT s.*,s.status AS status_siswa,k.nama AS kelas_nama,k.tingkat,k.jurusan,
+         u.nama AS wali_nama,u.nip AS wali_nip,t.nama AS ta_nama,
+         COALESCE((SELECT SUM(e.poin) FROM kejadian e
+           WHERE e.siswa_id=s.id AND e.jenis='pelanggaran'),0) AS pel,
+         COALESCE((SELECT SUM(e.poin) FROM kejadian e
+           WHERE e.siswa_id=s.id AND e.jenis='prestasi'),0) AS pres
+       FROM siswa s LEFT JOIN kelas k ON k.id=s.kelas_id
+       LEFT JOIN users u ON u.id=k.wali_id
+       LEFT JOIN tahun_ajaran t ON t.id=s.tahun_ajaran_id
+       WHERE s.id=ANY($1::bigint[]) ORDER BY s.id`,
+      [ids]
+    ));
+    return result.rows.map(row => decorateStudent(row, statusRules(values), sanctions(values)));
+  }
+
+  async function publicStudentCheck(tenantId, name, dateOfBirth) {
+    const values = await settings(tenantId);
+    if (String(values.portal_aktif === undefined ? '1' : values.portal_aktif) !== '1') {
+      return { status: 403, error: 'Portal cek poin sedang dinonaktifkan oleh sekolah.' };
+    }
+
+    const normalizedName = String(name || '').toLowerCase()
+      .replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+    const matches = await inTenant(tenantId, () => postgres.query(
+      `SELECT id,nama,tanggal_lahir FROM siswa
+       WHERE status='aktif' ORDER BY id`
+    ));
+    const target = matches.rows.find(row =>
+      String(row.tanggal_lahir || '').slice(0, 10) === String(dateOfBirth || '').slice(0, 10)
+      && String(row.nama || '').toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim()
+        === normalizedName
+    );
+    if (!target) {
+      return { status: 404, error: 'Data siswa tidak ditemukan. Periksa kembali penulisan nama lengkap dan tanggal lahir.' };
+    }
+
+    const detail = await studentDetail(tenantId, target.id);
+    const student = detail.siswa;
+    const categories = {};
+    for (const row of detail.riwayat) {
+      const key = (row.jenis === 'prestasi' ? '+' : '-') + (row.kategori_nama || row.judul || 'Lainnya');
+      categories[key] = categories[key] || {
+        nama: row.kategori_nama || row.judul,
+        jenis: row.jenis,
+        poin: row.poin,
+        jumlah: 0
+      };
+      categories[key].jumlah++;
+    }
+    return {
+      ok: true,
+      sekolah: {
+        nama: values.sekolah_nama, alamat: values.sekolah_alamat, telp: values.sekolah_telp,
+        email: values.sekolah_email, website: values.sekolah_website, npsn: values.sekolah_npsn,
+        kepala: values.kepala_nama, kepala_nip: values.kepala_nip, logo: values.logo,
+        tempat: values.print_tempat
+      },
+      siswa: {
+        id: student.id, nama: student.nama, kelas: student.kelas_nama,
+        nis: student.nis, nisn: student.nisn, gender: student.gender,
+        tanggal_lahir: student.tanggal_lahir, wali_nama: student.wali_nama,
+        pel: student.pel, pres: student.pres, bersih: student.bersih,
+        status: student.status_siswa
+      },
+      peringkat: Object.values(categories),
+      riwayat: detail.riwayat.map(row => ({
+        id: row.id, tanggal: row.tanggal, judul: row.judul, jenis: row.jenis,
+        poin: row.poin, kategori: row.kategori_nama, keterangan: row.keterangan,
+        bukti_url: row.bukti_url, semester: row.semester, ta_nama: row.ta_nama || ''
+      })),
+      rules: statusRules(values)
+    };
+  }
+
   async function issueStudentLetter(tenantId, user, sourceId, kind, paper, ip = '') {
     const studentId = Number(sourceId);
     if (!Number.isSafeInteger(studentId) || studentId <= 0) return null;
@@ -3896,6 +4602,166 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     return { ...result, snapshot: 'tersimpan' };
   }
 
+  async function resetPreview(tenantId, requestedYear) {
+    const yearId = Number(requestedYear) || 0;
+    const year = await inTenant(tenantId, async () => {
+      const result = await postgres.query('SELECT id,nama FROM tahun_ajaran WHERE id=$1', [yearId]);
+      return result.rows[0] || null;
+    });
+    if (!year) {
+      const error = new Error('Tahun pelajaran tidak ditemukan.');
+      error.statusCode = 404;
+      throw error;
+    }
+    return inTenant(tenantId, async () => {
+      const count = async (table, where = '', values = []) => {
+        const result = await postgres.query(`SELECT COUNT(*) AS count FROM "${table}"${where}`, values);
+        return Number(result.rows[0].count) || 0;
+      };
+      return {
+        ta: year,
+        jumlah: {
+          kejadian: await count('kejadian', ' WHERE ta_id=$1', [yearId]),
+          jurnal: await count('jurnal', ' WHERE ta_id=$1', [yearId]),
+          tindak_lanjut: await count('tindak_lanjut', ' WHERE ta_id=$1', [yearId]),
+          surat_log: await count('surat_log'),
+          wa_log: await count('wa_log'),
+          siswa: await count('siswa', " WHERE status='aktif'")
+        }
+      };
+    });
+  }
+
+  async function resetYear(tenantId, user, requestedYear, requestedScopes, ip = '') {
+    const yearId = Number(requestedYear) || 0;
+    if (!Number.isSafeInteger(yearId) || yearId <= 0) {
+      const error = new Error('Tahun pelajaran tidak ditemukan.');
+      error.statusCode = 404;
+      throw error;
+    }
+    const allowed = new Set((dbm.RESET_SCOPE || []).map(item => item.key));
+    const scopes = [...new Set((Array.isArray(requestedScopes) ? requestedScopes : [])
+      .map(clean).filter(Boolean))];
+    if (!scopes.length) throw new Error('Pilih minimal satu bagian data yang akan direset.');
+    const unknown = scopes.filter(scope => !allowed.has(scope));
+    if (unknown.length) throw new Error(`Bagian reset tidak dikenal: ${unknown.join(', ')}.`);
+
+    return inTenant(tenantId, () => postgres.transaction(async () => {
+      const yearResult = await postgres.query(
+        'SELECT id,nama FROM tahun_ajaran WHERE id=$1 FOR UPDATE', [yearId]
+      );
+      const year = yearResult.rows[0];
+      if (!year) {
+        const error = new Error('Tahun pelajaran tidak ditemukan.');
+        error.statusCode = 404;
+        throw error;
+      }
+      const snapshot = await dumpAll(tenantId);
+      await postgres.query(
+        `CREATE TABLE IF NOT EXISTS tenant_backup_snapshot (
+           id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+           created_at TEXT NOT NULL,
+           payload JSONB NOT NULL
+         )`
+      );
+      await postgres.query(
+        'INSERT INTO tenant_backup_snapshot(created_at,payload) VALUES($1,$2::jsonb)',
+        [now(), JSON.stringify(snapshot)]
+      );
+      await postgres.query(
+        `DELETE FROM tenant_backup_snapshot WHERE id NOT IN
+         (SELECT id FROM tenant_backup_snapshot ORDER BY id DESC LIMIT 3)`
+      );
+
+      let total = 0;
+      const remove = async (table, where = '', values = []) => {
+        const result = await postgres.query(`DELETE FROM "${table}"${where}`, values);
+        total += Number(result.rowCount) || 0;
+      };
+      if (scopes.includes('kejadian')) await remove('kejadian', ' WHERE ta_id=$1', [yearId]);
+      if (scopes.includes('jurnal')) await remove('jurnal', ' WHERE ta_id=$1', [yearId]);
+      if (scopes.includes('tindak_lanjut')) await remove('tindak_lanjut', ' WHERE ta_id=$1', [yearId]);
+      if (scopes.includes('surat_log')) await remove('surat_log');
+      if (scopes.includes('wa_log')) await remove('wa_log');
+
+      await identity.recordTenantAudit(
+        tenantId, user, 'RESET', 'pengaturan',
+        `Reset data tahun pelajaran ${year.nama || yearId} (${scopes.join(', ')}) — ${total} baris dihapus`,
+        ip
+      );
+      return { total, snapshot: 'tersimpan', scopes };
+    }));
+  }
+
+  async function mobileNavigation(tenantId) {
+    const values = await settings(tenantId);
+    const stored = parseJson(values.bottom_nav, {});
+    const roles = (dbm.ROLES || []).map(role => ({ key: role, label: dbm.ROLE_LABEL[role] }));
+    const config = Object.fromEntries((dbm.ROLES || []).map(role => [
+      role, Array.isArray(stored[role]) ? stored[role] : (dbm.BOTTOM_NAV_DEFAULT[role] || [])
+    ]));
+    return {
+      roles,
+      features: (dbm.FEATURES || []).map(feature => ({
+        key: feature.key, label: feature.label, grup: feature.grup
+      })),
+      nav: navFor(values),
+      config,
+      defaults: dbm.BOTTOM_NAV_DEFAULT,
+      max: dbm.BOTTOM_NAV_MAX
+    };
+  }
+
+  async function setMobileNavigation(tenantId, user, role, keys, ip = '') {
+    if (!(dbm.ROLES || []).includes(role)) throw new Error('Role tidak dikenal.');
+    if (!Array.isArray(keys) || !keys.length) {
+      throw new Error('Pilih minimal satu menu untuk navigasi bawah.');
+    }
+    const unknown = keys.filter(key => !(dbm.FEATURES || []).some(feature => feature.key === key));
+    if (unknown.length) throw new Error(`Menu tidak dikenal: ${unknown.join(', ')}.`);
+    if (keys.length > Number(dbm.BOTTOM_NAV_MAX)) {
+      throw new Error(`Maksimal ${dbm.BOTTOM_NAV_MAX} tombol navigasi bawah.`);
+    }
+    const values = await settings(tenantId);
+    const stored = parseJson(values.bottom_nav, {});
+    stored[role] = [...new Set(keys)];
+    await inTenant(tenantId, () => postgres.transaction(async () => {
+      const tenantCode = await postgres.query('SELECT tenant_kode FROM settings ORDER BY key LIMIT 1');
+      if (!tenantCode.rows[0]) throw new Error('Pengaturan sekolah belum memiliki kode tenant.');
+      await postgres.query(
+        `INSERT INTO settings(key,value,tenant_kode) VALUES('bottom_nav',$1,$2)
+         ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`,
+        [JSON.stringify(stored), tenantCode.rows[0].tenant_kode]
+      );
+      await identity.recordTenantAudit(
+        tenantId, user, 'UBAH', 'nav_mobile',
+        `Navigasi bawah role ${dbm.ROLE_LABEL[role]}: ${stored[role].join(' → ')}`, ip
+      );
+    }));
+    return mobileNavigation(tenantId);
+  }
+
+  async function resetMobileNavigation(tenantId, user, role, ip = '') {
+    if (!(dbm.ROLES || []).includes(role)) throw new Error('Role tidak dikenal.');
+    const values = await settings(tenantId);
+    const stored = parseJson(values.bottom_nav, {});
+    stored[role] = dbm.BOTTOM_NAV_DEFAULT[role] || [];
+    await inTenant(tenantId, () => postgres.transaction(async () => {
+      const tenantCode = await postgres.query('SELECT tenant_kode FROM settings ORDER BY key LIMIT 1');
+      if (!tenantCode.rows[0]) throw new Error('Pengaturan sekolah belum memiliki kode tenant.');
+      await postgres.query(
+        `INSERT INTO settings(key,value,tenant_kode) VALUES('bottom_nav',$1,$2)
+         ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`,
+        [JSON.stringify(stored), tenantCode.rows[0].tenant_kode]
+      );
+      await identity.recordTenantAudit(
+        tenantId, user, 'UBAH', 'nav_mobile',
+        `Navigasi bawah role ${dbm.ROLE_LABEL[role]} dikembalikan ke bawaan`, ip
+      );
+    }));
+    return mobileNavigation(tenantId);
+  }
+
   async function saveSettingValues(tenantId, user, values, ip = '', action = 'UBAH PENGATURAN') {
     const entries = Object.entries(values || {}).map(([key, value]) => [
       clean(key), value === null || value === undefined ? '' : String(value)
@@ -3928,11 +4794,14 @@ function createPostgresTenantData(postgres, identity, dbm, options = {}) {
     followUps, saveFollowUp, deleteFollowUp,
     journals, saveJournal, users, usernames, importUsers, saveUser, deleteUsers, savePermission,
     saveProfile, settingsView, saveSettings, saveSettingValues, saveNavigation, setActiveYear,
-    yearList, saveYear, yearImpact, deleteYear,
-    students, reportRows, studentDetail, issueStudentLetter, saveStudent, importStudents, bulkStudents, deleteStudent,
+    yearList, saveYear, yearImpact, deleteYear, yearPromotionPreview, promoteYear,
+    students, reportRows, studentOptions, detection, activityHistory, deleteActivityHistory,
+    analytics, disciplineCalendar, setupChecklist, orphanData, deleteOrphans,
+    studentDetail, waStudents, publicStudentCheck, issueStudentLetter, saveStudent, importStudents, bulkStudents, deleteStudent,
     saveClass, importClasses, deleteClass, deleteClasses,
     saveCategory, importCategories, deleteCategory, deleteCategories, dumpAll,
-    validateBackup, restoreAll
+    validateBackup, restoreAll, resetPreview, resetYear,
+    mobileNavigation, setMobileNavigation, resetMobileNavigation
   });
 }
 

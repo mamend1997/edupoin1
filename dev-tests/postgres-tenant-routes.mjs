@@ -5,7 +5,7 @@ import mountTenantRoutes from '../postgres-tenant-routes.js';
 test('PostgreSQL tenant routes authorize and use tenant-scoped data services', async () => {
   const routes = new Map();
   const calls = [];
-  const tenant = { id: 44, status: 'aktif', lifetime: 1 };
+  const tenant = { id: 44, status: 'aktif', lifetime: 1, slug: 'school-pg', portal_slug: 'school-pg', portal_aktif: 1 };
   const user = { id: 7, nama: 'Admin PG', role: 'admin' };
   const tenantData = {
     async master(id) {
@@ -20,6 +20,67 @@ test('PostgreSQL tenant routes authorize and use tenant-scoped data services', a
     async dashboard(id, filters, account) {
       calls.push(['dashboard', id, filters, account.id]);
       return { kpi: { siswa: 1 } };
+    },
+    async resetPreview(id, yearId) {
+      calls.push(['resetPreview', id, yearId]);
+      return { ta: { id: yearId, nama: '2026/2027' }, jumlah: { kejadian: 2 } };
+    },
+    async resetYear(id, account, yearId, scopes, ip) {
+      calls.push(['resetYear', id, account.id, yearId, scopes, ip]);
+      return { total: 2, snapshot: 'tersimpan', scopes };
+    },
+    async mobileNavigation(id) {
+      calls.push(['mobileNavigation', id]);
+      return { roles: [], features: [], nav: [], config: { admin: ['dashboard'] }, defaults: {}, max: 5 };
+    },
+    async setMobileNavigation(id, account, role, keys, ip) {
+      calls.push(['setMobileNavigation', id, account.id, role, keys, ip]);
+      return { config: { [role]: keys } };
+    },
+    async resetMobileNavigation(id, account, role, ip) {
+      calls.push(['resetMobileNavigation', id, account.id, role, ip]);
+      return { config: { [role]: ['dashboard'] } };
+    },
+    async studentOptions(id, filters, account) {
+      calls.push(['studentOptions', id, filters.all, account.id]);
+      return { rows: [{ id: 12, nama: 'Siswa PG' }], total: 1, q: filters.q || '' };
+    },
+    async waStudents(id, ids) {
+      calls.push(['waStudents', id, ids]);
+      return [{ id: 12, nama: 'Siswa PG', kelas_nama: 'X RPL', parent_phone: '628123456789',
+        tahun_ajaran_id: 2, pel: 5, pres: 0, bersih: -5, status: { label: 'Aman' }, sanksi: null }];
+    },
+    async detection(id, year, account) {
+      calls.push(['detection', id, year, account.id]);
+      return { dini: {}, list: [{ id: 12 }], riwayat: [], total: 1 };
+    },
+    async activityHistory(id, filters, account) {
+      calls.push(['activityHistory', id, filters.ta, account.id]);
+      return [{ id: 12, sumber: 'kejadian' }];
+    },
+    async deleteActivityHistory(id, account, items, permissions, ip) {
+      calls.push(['deleteActivityHistory', id, account.id, items.length, permissions.kejadian, ip]);
+      return { ok: true, jumlah: 1, ditolak: 0 };
+    },
+    async analytics(id, filters, account) {
+      calls.push(['analytics', id, filters.ta, account.id]);
+      return { selectedYear: { id: 2 }, semester: '', total: 0 };
+    },
+    async disciplineCalendar(id, filters, account) {
+      calls.push(['disciplineCalendar', id, filters.ta, account.id]);
+      return { selectedYear: { id: 2 }, bulan: '2027-01', days: {}, kelas: [] };
+    },
+    async setupChecklist(id) {
+      calls.push(['setupChecklist', id]);
+      return { stages: {}, completed: 0, total: 0, percent: 0 };
+    },
+    async orphanData(id) {
+      calls.push(['orphanData', id]);
+      return [];
+    },
+    async deleteOrphans(id, account, items, ip) {
+      calls.push(['deleteOrphans', id, account.id, items.length, ip]);
+      return 0;
     },
     async reportRows(id, filters, account) {
       calls.push(['reportRows', id, filters.ta, account.id]);
@@ -194,7 +255,10 @@ test('PostgreSQL tenant routes authorize and use tenant-scoped data services', a
       calls.push(['savePermission', id, account.id, role, perms, ip]);
       return { ok: true, perms: { siswa: { view: 1, write: 0, delete: 0 } } };
     },
-    async resolveYear(id) { calls.push(['year', id]); return { active: { id: 2 } }; },
+    async resolveYear(id, requested) {
+      calls.push(['year', id, requested]);
+      return { active: { id: 2 }, selected: { id: Number(requested) || 2 }, rows: [{ id: 2, nama: '2026/2027' }] };
+    },
     async classesFor(id) { calls.push(['classes', id]); return [{ id: 3, nama: 'X RPL' }]; },
     async students(id, filters, account) {
       calls.push(['students', id, filters, account.id]);
@@ -319,10 +383,66 @@ test('PostgreSQL tenant routes authorize and use tenant-scoped data services', a
       async settings() { return { maintenance_aktif: '0' }; },
       async tenantFeatureAllowed() { return true; },
       async tenantCan() { return true; },
-      async revokeTenantSessions(id) { calls.push(['revoke', id]); }
+      async revokeTenantSessions(id) { calls.push(['revoke', id]); },
+      async setPortalSlug(id, slug, by) {
+        calls.push(['setPortalSlug', id, slug, by]);
+        return { slug, path: `/${slug}/portal-siswa`, oldPath: '/old/portal-siswa' };
+      }
     },
+    whatsapp: {
+      async config(id) {
+        calls.push(['waConfig', id]);
+        return {
+          values: { sekolah_nama: 'SMK PostgreSQL' },
+          gateway: { aktif: true, url: 'https://api.fonnte.com/send', token: 'test-token', cooldownJam: 24, template: 'Pesan {nama}' }
+        };
+      },
+      async settingsView(id) {
+        calls.push(['waSettingsView', id]);
+        return { ok: true, config: { aktif: true, alfa_aktif: 1 } };
+      },
+      async saveSettings(id, account, body, ip) {
+        calls.push(['waSaveSettings', id, account.id, body.aktif, ip]);
+        return { ok: true, pesan: 'Pengaturan disimpan.' };
+      },
+      async lastMap(id) { calls.push(['waLastMap', id]); return new Map(); },
+      lockOf() { return null; },
+      studentMessage(student, school, name, template) {
+        calls.push(['waMessage', tenant.id, student.id, school, name, template]);
+        return `Pesan ${student.nama}`;
+      },
+      async send(phone, message, config, id) {
+        calls.push(['waSend', phone, message, config.aktif, id]);
+        return { status: 'terkirim', error: '' };
+      },
+      async addLog(id, row) { calls.push(['waAddLog', id, row.jenis, row.siswaId]); return 12; },
+      async logs(id, limit) { calls.push(['waLogs', id, limit]); return [{ id: 12 }]; }
+    },
+    postgresFeedback: {
+      async list(options) { calls.push(['feedbackList', options.schema, options.userId]); return [{ id: 91 }]; },
+      async stats(schema) { calls.push(['feedbackStats', schema]); return { total: 1, baru: 1 }; },
+      async add(options) { calls.push(['feedbackAdd', options.schema, options.taId, options.data.pesan]); return 91; },
+      async update(options) { calls.push(['feedbackUpdate', options.schema, options.id, options.status]); return true; },
+      async remove(options) { calls.push(['feedbackRemove', options.schema, options.ids]); return options.ids.length; }
+    },
+    feedbackSchema: id => `tenant_${id}`,
     dbm: {
       TRASH_DAYS: 30,
+      ORPHAN_CHECKS: [{ key: 'siswa_kelas', tabel: 'siswa', label: 'Siswa tanpa kelas' }],
+      RESET_SCOPE: [
+        { key: 'kejadian', label: 'Riwayat kejadian' },
+        { key: 'jurnal', label: 'Jurnal' }
+      ],
+      ROLES: ['admin', 'guru'],
+      ROLE_LABEL: { admin: 'Administrator', guru: 'Guru' },
+      FEATURES: [{ key: 'dashboard', label: 'Dashboard', grup: 'Utama' }],
+      BOTTOM_NAV_DEFAULT: { admin: ['dashboard'] },
+      BOTTOM_NAV_MAX: 5,
+      FEEDBACK_JENIS: [{ key: 'masukan', label: 'Masukan' }],
+      FEEDBACK_STATUS: [
+        { key: 'baru', label: 'Baru' }, { key: 'dibaca', label: 'Dibaca' },
+        { key: 'diproses', label: 'Diproses' }, { key: 'selesai', label: 'Selesai' }
+      ],
       now: () => '2027-01-01 08:00:00',
       userRoleList: account => [account.role],
       romanOf: value => String(value)
@@ -390,6 +510,113 @@ test('PostgreSQL tenant routes authorize and use tenant-scoped data services', a
   const dashboard = await invoke('GET', '/api/dashboard', { query: { ta: '2', semester: 'ganjil' } });
   assert.equal(dashboard.statusCode, 200);
   assert.equal(dashboard.body.kpi.siswa, 1);
+  const resetPreview = await invoke('GET', '/api/reset-ta/preview', { query: { ta: '2' } });
+  assert.equal(resetPreview.statusCode, 200);
+  assert.equal(resetPreview.body.jumlah.kejadian, 2);
+  const resetConfirmation = await invoke('POST', '/api/reset-ta', {
+    body: { konfirmasi: 'no', ta_id: 2, scope: ['kejadian'] }
+  });
+  assert.equal(resetConfirmation.statusCode, 400);
+  const reset = await invoke('POST', '/api/reset-ta', {
+    body: { konfirmasi: 'RESET', ta_id: 2, scope: ['kejadian', 'jurnal'] }
+  });
+  assert.equal(reset.statusCode, 200);
+  assert.equal(reset.body.snapshot, 'tersimpan');
+  assert.ok(calls.some(call => call[0] === 'resetYear' && call[2] === user.id && call[3] === 2));
+
+  const portalSlug = await invoke('GET', '/api/portal-slug');
+  assert.equal(portalSlug.statusCode, 200);
+  assert.equal(portalSlug.body.path, '/school-pg/portal-siswa');
+  const savedPortalSlug = await invoke('POST', '/api/portal-slug', { body: { slug: 'school-new' } });
+  assert.equal(savedPortalSlug.statusCode, 200);
+  assert.equal(savedPortalSlug.body.path, '/school-new/portal-siswa');
+
+  const mobileNav = await invoke('GET', '/api/nav-mobile');
+  assert.equal(mobileNav.statusCode, 200);
+  assert.deepEqual(mobileNav.body.config.admin, ['dashboard']);
+  const savedMobileNav = await invoke('POST', '/api/nav-mobile', {
+    body: { role: 'guru', keys: ['dashboard'] }
+  });
+  assert.equal(savedMobileNav.statusCode, 200);
+  assert.deepEqual(savedMobileNav.body.config.guru, ['dashboard']);
+  const resetMobileNav = await invoke('POST', '/api/nav-mobile/reset', {
+    body: { role: 'admin' }
+  });
+  assert.equal(resetMobileNav.statusCode, 200);
+  assert.deepEqual(resetMobileNav.body.config.admin, ['dashboard']);
+  user.role = 'guru';
+  const deniedMobileNav = await invoke('GET', '/api/nav-mobile');
+  assert.equal(deniedMobileNav.statusCode, 403);
+  user.role = 'admin';
+
+  const waSettings = await invoke('GET', '/api/wa/pengaturan');
+  assert.equal(waSettings.statusCode, 200);
+  const savedWaSettings = await invoke('POST', '/api/wa/pengaturan', { body: { aktif: true } });
+  assert.equal(savedWaSettings.statusCode, 200);
+  const waSend = await invoke('POST', '/api/wa/siswa/:id', {}, { id: '12' });
+  assert.equal(waSend.statusCode, 200);
+  assert.equal(waSend.body.status, 'terkirim');
+  const waStatus = await invoke('GET', '/api/wa/status', { query: { ids: '12' } });
+  assert.equal(waStatus.statusCode, 200);
+  const waMassal = await invoke('POST', '/api/wa/massal', { body: { ids: [12] } });
+  assert.equal(waMassal.statusCode, 200);
+  assert.deepEqual(waMassal.body.terkirim, ['Siswa PG']);
+  const waLogs = await invoke('GET', '/api/wa/log', { query: { limit: '20' } });
+  assert.equal(waLogs.statusCode, 200);
+  assert.equal(waLogs.body.rows.length, 1);
+  const waTest = await invoke('POST', '/api/wa/uji', {
+    body: { phone: '08123456789', pesan: 'uji' }
+  });
+  assert.equal(waTest.statusCode, 200);
+
+  const feedbackRows = await invoke('GET', '/api/feedback', {
+    query: { status: 'baru', q: 'bantuan' }
+  });
+  assert.equal(feedbackRows.statusCode, 200);
+  assert.equal(feedbackRows.body.semua, true);
+  assert.equal(feedbackRows.body.rows[0].id, 91);
+  const feedbackAdded = await invoke('POST', '/api/feedback', {
+    body: { jenis: 'masukan', pesan: 'Masukan dari PostgreSQL' }
+  });
+  assert.equal(feedbackAdded.statusCode, 200);
+  assert.equal(feedbackAdded.body.id, 91);
+  const feedbackStatus = await invoke('POST', '/api/feedback/status', {
+    body: { id: 91, status: 'selesai', balasan: 'Sudah ditangani.' }
+  });
+  assert.equal(feedbackStatus.statusCode, 200);
+  const feedbackDeleted = await invoke('POST', '/api/feedback/delete', { body: { ids: [91] } });
+  assert.equal(feedbackDeleted.statusCode, 200);
+  assert.equal(feedbackDeleted.body.jumlah, 1);
+
+  const options = await invoke('GET', '/api/siswa-options', { query: { all: '1', q: 'Siswa' } });
+  assert.equal(options.statusCode, 200);
+  assert.equal(options.body.rows[0].nama, 'Siswa PG');
+  const detection = await invoke('GET', '/api/deteksi', { query: { ta: '2' } });
+  assert.equal(detection.statusCode, 200);
+  assert.equal(detection.body.list.length, 1);
+  const history = await invoke('GET', '/api/riwayat', { query: { ta: '2' } });
+  assert.equal(history.statusCode, 200);
+  assert.equal(history.body.rows[0].sumber, 'kejadian');
+  const deletedHistory = await invoke('POST', '/api/riwayat/hapus-massal', {
+    body: { items: [{ sumber: 'kejadian', id: 19 }] }
+  });
+  assert.equal(deletedHistory.statusCode, 200);
+  assert.equal(calls.some(call => call[0] === 'deleteActivityHistory' && call[3] === 1), true);
+  const analytics = await invoke('GET', '/api/analitik', { query: { ta: '2' } });
+  assert.equal(analytics.statusCode, 200);
+  assert.equal(analytics.body.filters.taId, 2);
+  const calendar = await invoke('GET', '/api/kalender', { query: { ta: '2', bulan: '2027-01' } });
+  assert.equal(calendar.statusCode, 200);
+  assert.equal(calendar.body.filters.taId, 2);
+  const checklist = await invoke('GET', '/api/setup-checklist');
+  assert.equal(checklist.statusCode, 200);
+  const orphanAudit = await invoke('GET', '/api/audit-data');
+  assert.equal(orphanAudit.statusCode, 200);
+  assert.equal(orphanAudit.body.tabel[0].key, 'siswa_kelas');
+  const orphanDelete = await invoke('POST', '/api/audit-data/delete', {
+    body: { items: [{ tabel: 'siswa', ids: [17] }] }
+  });
+  assert.equal(orphanDelete.statusCode, 200);
   const pointReport = await invoke('GET', '/api/laporan/rekap', {
     query: { ta: '2', semester: 'ganjil', kelas: '3', status: 'all' }
   });
@@ -649,7 +876,9 @@ test('PostgreSQL tenant routes authorize and use tenant-scoped data services', a
   });
   assert.equal(deletedClasses.statusCode, 200);
   assert.equal(deletedClasses.body.dihapus, 2);
-  assert.ok(calls.filter(call => !call[0].endsWith('Preview'))
+  assert.ok(calls.filter(call => !call[0].endsWith('Preview')
+      && !['waMessage', 'waSend', 'feedbackList', 'feedbackStats', 'feedbackAdd',
+        'feedbackUpdate', 'feedbackRemove'].includes(call[0]))
     .every(call => call[1] === tenant.id));
   assert.ok(calls.some(call => call[0] === 'restoreTrash' && call[1] === tenant.id && call[4] === '127.0.0.1'));
 

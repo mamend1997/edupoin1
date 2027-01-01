@@ -41,6 +41,7 @@ const postgresControlPlane = postgresAuthStage
     dbm,
     hashPassword: lib.hashPassword,
     slugIsReserved: saas.slugIsReserved,
+    portalSuffix: saas.PORTAL_SUFIX,
     randomPassword: () => saas.randomPassword(12)
   })
   : null;
@@ -52,6 +53,13 @@ const postgresTenantData = postgresAuthStage
       globalAppName: () => saas.branding().app_nama,
       isWebsite: value => isWebsite(value),
       normalizeWebsite: value => normWebsite(value)
+    }
+  )
+  : null;
+const postgresTenantWhatsApp = postgresAuthStage
+  ? require('./postgres-wa').createPostgresTenantWhatsApp(
+    postgres, postgresTenantData, dbm, {
+      now: dbm.now, normalizePhone: lib.normPhone, plusMinutesStamp: lib.plusMinutesStamp
     }
   )
   : null;
@@ -72,7 +80,7 @@ const postgresContext = postgresAuthStage
 if (process.env.POSTGRES_FEEDBACK === '1' && !postgres) {
   throw new Error('POSTGRES_FEEDBACK=1 memerlukan DATABASE_URL.');
 }
-const postgresFeedback = process.env.POSTGRES_FEEDBACK === '1'
+const postgresFeedback = (postgresAuthStage || process.env.POSTGRES_FEEDBACK === '1')
   ? require('./postgres-feedback').createFeedbackService(postgres, dbm.now)
   : null;
 const feedbackSchemaOf = req => {
@@ -91,7 +99,7 @@ const POSTGRES_AUTH_STAGE_ALLOWED = new Set([
   '/api/login', '/api/super/login', '/api/session/touch',
   '/api/session/info', '/api/logout', '/api/bootstrap',
   '/api/daftar/otp', '/api/daftar',
-  '/api/public/config',
+  '/api/public/config', '/api/public/sekolah',
   '/api/langganan', '/api/langganan/bayar',
   '/api/langganan/gateway/status', '/api/langganan/gateway/simulasi',
   '/api/domain', '/api/domain/cek',
@@ -115,18 +123,33 @@ const POSTGRES_AUTH_STAGE_ALLOWED = new Set([
   '/api/super/qris', '/api/super/cron',
   '/api/super/backup', '/api/super/backup/zip', '/api/super/backup/sql',
   '/api/super/backup/restore', '/api/super/backup/telegram',
-  '/api/super/backup/telegram/uji', '/api/super/backup/kirim'
+  '/api/super/backup/telegram/uji', '/api/super/backup/kirim',
+  '/api/super/ai-config', '/api/super/ai-test'
 ]);
 const POSTGRES_TENANT_ALLOWED = new Set([
+  '/api/public/check',
+  '/api/siswa-options', '/api/deteksi', '/api/riwayat', '/api/riwayat/hapus-massal',
+  '/api/analitik', '/api/kalender', '/api/setup-checklist',
+  '/api/audit-data', '/api/audit-data/delete',
   '/api/dashboard', '/api/master', '/api/form-master',
   '/api/laporan/rekap', '/api/rekap/print', '/api/export/rekap.xlsx', '/api/export/rekap.doc',
+  '/api/reset-ta/preview', '/api/reset-ta', '/api/portal-slug',
+  '/api/nav-mobile', '/api/nav-mobile/reset',
+  '/api/wa/status', '/api/wa/massal', '/api/wa/log',
+  '/api/wa/pengaturan', '/api/wa/uji',
+  '/api/feedback', '/api/feedback/status', '/api/feedback/delete',
+  '/api/assistant/chat',
   '/api/kejadian', '/api/kejadian/save', '/api/kejadian/bulk-delete',
   '/api/tindak-lanjut', '/api/tindak-lanjut/save',
   '/api/jurnal', '/api/jurnal/save',
   '/api/settings', '/api/settings/save', '/api/settings/nav', '/api/settings/tahun', '/api/storage',
   '/api/tahun', '/api/tahun/save',
   '/api/tahun/delete',
+  '/api/tahun/kenaikan/preview', '/api/tahun/kenaikan',
   '/api/jadwal', '/api/jadwal/pengaturan',
+  '/api/jadwal/ai/konfigurasi', '/api/jadwal/ai/guru', '/api/jadwal/ai/beban',
+  '/api/jadwal/ai/beban/sinkron', '/api/jadwal/ai/ruang', '/api/jadwal/ai/ruang/hapus',
+  '/api/jadwal/ai/generate', '/api/jadwal/ai/apply', '/api/jadwal/ai/terakhir',
   '/api/tingkat', '/api/tingkat/terapkan',
   '/api/users', '/api/users/save', '/api/users/bulk-delete', '/api/users-template.xlsx',
   '/api/users/import/preview', '/api/users/import/commit', '/api/profile/save', '/api/permissions',
@@ -137,6 +160,14 @@ const POSTGRES_TENANT_ALLOWED = new Set([
   '/api/kelas-template.xlsx', '/api/kelas/import/preview', '/api/kelas/import/commit',
   '/api/mapel', '/api/mapel/save', '/api/mapel/template.xlsx',
   '/api/mapel/import/preview', '/api/mapel/import/commit',
+  '/api/monitor-kbm', '/api/monitor-kbm/pratinjau',
+  '/api/monitor-kbm/nonaktif', '/api/monitor-kbm/nonaktif-masal',
+  '/api/tukar-jadwal', '/api/tukar-jadwal/kandidat', '/api/tukar-jadwal/putus',
+  '/api/tukar-jadwal/pembatalan', '/api/tukar-jadwal/pembatalan/masuk',
+  '/api/tukar-jadwal/pembatalan/putus',
+  '/api/guru-pengganti', '/api/guru-pengganti/kandidat',
+  '/api/guru-pengganti/riwayat/detail', '/api/guru-pengganti/tunjuk',
+  '/api/guru-pengganti/riwayat/hapus', '/api/guru-pengganti/batal',
   '/api/kategori', '/api/kategori/save', '/api/kategori/bulk-delete',
   '/api/kategori-template.xlsx', '/api/kategori/import/preview', '/api/kategori/import/commit',
   '/api/backup/json', '/api/backup/zip', '/api/backup/info', '/api/backup/restore',
@@ -902,10 +933,13 @@ const postgresTenantRoutes = postgresAuthStage
   ? require('./postgres-tenant-routes')({
     get, post, del, json, fail, readBody, contextOf, tenantData: postgresTenantData,
     controlPlane: postgresControlPlane, dbm, parseDOB, normalizePhone: lib.normPhone,
+    whatsapp: postgresTenantWhatsApp, postgresFeedback,
+    feedbackSchema: tenantId => postgres.schemaForTenantId(tenantId), postgresFeedback,
     ipOf, today: lib.todayISO, identity: postgresIdentity, sendFile, sendHtml, doc, parseBackupPayload,
     telegramBackup, importUsersPreview, importStudentPreview: importSiswaPreview,
     importClassPreview: importKelasPreview, importCategoryPreview: importKategoriPreview,
-    importSubjectPreview: importMapelPreview, lib
+    importSubjectPreview: importMapelPreview, portalSuffix: saas.PORTAL_SUFIX,
+    appBaseUrl, lib
   })
   : null;
 if (postgresAuthStage) {
@@ -983,7 +1017,9 @@ async function requestAssistantProvider(provider, messages, maxTokens = 700) {
 
 post('/api/super/ai-test', async (req, res) => {
   if (!guardSuper(req, res)) return;
-  const config = saas.assistantConfig();
+  const config = postgresAuthStage
+    ? await postgresControlPlane.assistantConfig()
+    : saas.assistantConfig();
   const providers = [
     { name: 'utama', apiKey: config.apiKey, baseUrl: config.baseUrl, model: config.model },
     { name: 'cadangan', apiKey: config.fallbackApiKey, baseUrl: config.fallbackBaseUrl, model: config.fallbackModel }
@@ -1009,9 +1045,40 @@ post('/api/super/ai-test', async (req, res) => {
 }, { saas: true });
 
 post('/api/assistant/chat', async (req, res) => {
-  const user = guard(req, res, 'dashboard', 'view');
-  if (!user) return;
   const session = sessionFrom(req);
+  let user;
+  if (postgresAuthStage) {
+    if (!session) return fail(res, 401, 'Sesi berakhir. Silakan masuk kembali.');
+    if (session.scope === 'super') {
+      return fail(res, 400, 'Panel Super Admin tidak memakai endpoint ini. Gunakan tombol "Login as Tenant" untuk membuka panel sekolah.');
+    }
+    const ctx = contextOf(req);
+    if (!ctx.tenant) return fail(res, 403, 'Tenant sekolah tidak ditemukan.');
+    if (ctx.tenant.status === 'ditangguhkan') {
+      return fail(res, 402, 'Masa aktif layanan sekolah sudah berakhir (akun ditangguhkan). Silakan perpanjang melalui menu Info & Layanan.');
+    }
+    user = session.user;
+    let roles = Array.isArray(user.roles) ? user.roles : [];
+    if (!roles.length && typeof user.roles === 'string') {
+      try {
+        const parsed = JSON.parse(user.roles);
+        if (Array.isArray(parsed)) roles = parsed;
+      } catch (error) {
+        roles = [];
+      }
+    }
+    roles = [...new Set([user.role, ...roles].filter(Boolean))];
+    user.roles = roles;
+    if (!await postgresControlPlane.tenantCan(ctx.tenant.id, roles, 'dashboard', 'view')) {
+      return fail(res, 403, 'Anda tidak memiliki izin "Lihat" pada modul ini.');
+    }
+    if (!await postgresControlPlane.tenantFeatureAllowed(ctx.tenant.id, 'dashboard')) {
+      return fail(res, 403, 'Modul ini tidak termasuk dalam paket langganan sekolah Anda. Silakan tingkatkan paket melalui menu Info & Layanan.');
+    }
+  } else {
+    user = guard(req, res, 'dashboard', 'view');
+    if (!user) return;
+  }
   if (!session || session.scope !== 'tenant') return fail(res, 403, 'Asisten edupoin hanya tersedia untuk pengguna sekolah.');
 
   const body = await readBody(req, 16 * 1024);
@@ -1038,7 +1105,9 @@ post('/api/assistant/chat', async (req, res) => {
     for (const [key, value] of assistantRate) if (now - value.start > 60_000) assistantRate.delete(key);
   }
 
-  const aiConfig = saas.assistantConfig();
+  const aiConfig = postgresAuthStage
+    ? await postgresControlPlane.assistantConfig()
+    : saas.assistantConfig();
   const providers = [
     { name: 'utama', apiKey: aiConfig.apiKey, baseUrl: aiConfig.baseUrl, model: aiConfig.model },
     { name: 'cadangan', apiKey: aiConfig.fallbackApiKey, baseUrl: aiConfig.fallbackBaseUrl, model: aiConfig.fallbackModel }
@@ -1047,9 +1116,27 @@ post('/api/assistant/chat', async (req, res) => {
     return fail(res, 503, 'Asisten AI belum dikonfigurasi. Atur API key utama atau cadangan di Super Admin → Integrasi → AI Tutorial edupoin.');
   }
 
-  const allowedTargets = assistantHelp.TARGETS.filter(target =>
-    (!target.feature || (dbm.can(user, target.feature, target.action || 'view') && fiturBoleh(req, target.feature)))
-  );
+  let allowedTargets;
+  if (postgresAuthStage) {
+    const ctx = contextOf(req);
+    allowedTargets = [];
+    for (const target of assistantHelp.TARGETS) {
+      if (!target.feature) {
+        allowedTargets.push(target);
+        continue;
+      }
+      const action = target.action || 'view';
+      const [permitted, featureEnabled] = await Promise.all([
+        postgresControlPlane.tenantCan(ctx.tenant.id, user.roles || [user.role], target.feature, action),
+        postgresControlPlane.tenantFeatureAllowed(ctx.tenant.id, target.feature)
+      ]);
+      if (permitted && featureEnabled) allowedTargets.push(target);
+    }
+  } else {
+    allowedTargets = assistantHelp.TARGETS.filter(target =>
+      (!target.feature || (dbm.can(user, target.feature, target.action || 'view') && fiturBoleh(req, target.feature)))
+    );
+  }
   const failures = [];
   for (const provider of providers) {
     const result = await requestAssistantProvider(provider, [
@@ -1091,14 +1178,22 @@ require('./postgres-service')({ get, json, fail, guardSuper, postgres });
 /* ---------- publik ---------- */
 get('/api/public/config', async (req, res, q) => {
   if (postgresAuthStage) {
-    if (String(q.global || '') !== '1') {
-      return fail(res, 503, 'Konfigurasi publik tenant belum dialihkan ke PostgreSQL.');
-    }
     try {
-      const [platform, legal] = await Promise.all([
+      const [platform, legal, context] = await Promise.all([
         postgresControlPlane.branding(),
-        postgresControlPlane.legal()
+        postgresControlPlane.legal(),
+        postgresContext.load(req)
       ]);
+      const globalOnly = String(q.global || '') === '1';
+      const bySlug = q.slug ? await postgresIdentity.tenantByPortalSlug(q.slug) : null;
+      const byCode = q.kode ? await postgresIdentity.tenantByKode(q.kode) : null;
+      const byDomain = req.headers.host ? await postgresIdentity.tenantByDomain(req.headers.host) : null;
+      const tenant = globalOnly ? null : (bySlug || byCode || context.tenant || byDomain);
+      const s = tenant ? await postgresTenantData.settings(tenant.id) : {};
+      const portalSlug = tenant
+        ? String(tenant.portal_slug || tenant.slug || tenant.nama || '').toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40)
+        : '';
       return json(res, 200, {
         ok: true,
         platform: {
@@ -1119,11 +1214,18 @@ get('/api/public/config', async (req, res, q) => {
           harga_bulanan: platform.harga_bulanan, harga_tahunan: platform.harga_tahunan
         },
         branding_version: platform.version,
-        app_nama: platform.app_nama, app_logo: platform.logo,
-        sekolah_nama: '', sekolah_alamat: '', sekolah_telp: '', sekolah_email: '', sekolah_website: '',
-        kepala_nama: '', kepala_nip: '', npsn: '', wakasek_nama: '', wakasek_nip: '',
-        wakasek_jabatan: '', logo: '', primary_color: '', gradient_bg: '',
-        portal_aktif: '1', portal_judul: '', portal_subtitle: '', sekolah_kode: '', portal_slug: '',
+        app_nama: s.app_nama || platform.app_nama,
+        app_logo: s.app_logo || s.logo || platform.logo,
+        sekolah_nama: tenant ? tenant.nama : '', sekolah_alamat: s.sekolah_alamat || '',
+        sekolah_telp: s.sekolah_telp || '', sekolah_email: s.sekolah_email || '',
+        sekolah_website: s.sekolah_website || '',
+        kepala_nama: s.kepala_nama || '', kepala_nip: s.kepala_nip || '',
+        npsn: s.sekolah_npsn || '', wakasek_nama: s.wakasek_nama || '',
+        wakasek_nip: s.wakasek_nip || '', wakasek_jabatan: s.wakasek_jabatan || '',
+        logo: s.logo || '', primary_color: s.primary_color || '', gradient_bg: s.gradient_bg || '',
+        portal_aktif: s.portal_aktif === undefined ? '1' : s.portal_aktif,
+        portal_judul: s.portal_judul || '', portal_subtitle: s.portal_subtitle || '',
+        sekolah_kode: tenant ? tenant.kode : '', portal_slug: portalSlug,
         version: APP_VERSION
       });
     } catch (error) {
@@ -1179,7 +1281,31 @@ get('/api/public/config', async (req, res, q) => {
    Dipakai halaman portal (/<slug>/portal-siswa): mengubah slug di URL menjadi
    kode sekolah, lalu seluruh permintaan portal mengirim header X-Sekolah-Kode
    agar data yang dibaca benar-benar milik sekolah tersebut. */
-get('/api/public/portal/:slug', (req, res, q, params) => {
+get('/api/public/portal/:slug', async (req, res, q, params) => {
+  if (postgresAuthStage) {
+    try {
+      const slug = String(params.slug || '').toLowerCase();
+      const tenant = req.__postgresPublicTenant
+        || await postgresIdentity.tenantByPortalSlug(slug)
+        || await postgresIdentity.tenantByKode(slug);
+      if (!tenant) return fail(res, 404, 'Portal sekolah tidak ditemukan. Periksa kembali tautan yang Anda terima.');
+      if (tenant.status === 'nonaktif') return fail(res, 403, 'Sekolah ini sedang tidak aktif di platform.');
+      const portalSlug = String(tenant.portal_slug || tenant.slug || tenant.nama || '')
+        .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+      return json(res, 200, {
+        ok: true,
+        sekolah: { kode: tenant.kode, nama: tenant.nama, jenjang: tenant.jenjang, alamat: tenant.alamat || '' },
+        portal: {
+          slug: portalSlug,
+          path: Number(tenant.portal_aktif) !== 0 ? `/${portalSlug}/portal-siswa` : '',
+          aktif: Number(tenant.portal_aktif) !== 0
+        }
+      });
+    } catch (error) {
+      console.error('[postgres] resolusi portal sekolah gagal:', error);
+      return fail(res, 503, 'Portal sekolah PostgreSQL sementara tidak tersedia.');
+    }
+  }
   const slug = String(params.slug || '').toLowerCase();
   const t = saas.tenantByPortalSlug(slug) || saas.tenantByKode(slug);
   if (!t) return fail(res, 404, 'Portal sekolah tidak ditemukan. Periksa kembali tautan yang Anda terima.');
@@ -1192,9 +1318,31 @@ get('/api/public/portal/:slug', (req, res, q, params) => {
       aktif: Number(t.portal_aktif) !== 0
     }
   });
-});
+}, { postgresTenant: true });
 
-get('/api/public/portal/:slug/siswa', (req, res, q, params) => {
+get('/api/public/portal/:slug/siswa', async (req, res, q, params) => {
+  if (postgresAuthStage) {
+    try {
+      const tenant = req.__postgresPublicTenant;
+      if (!tenant || tenant.status === 'nonaktif') return fail(res, 404, 'Portal sekolah tidak ditemukan.');
+      const settings = await postgresTenantData.settings(tenant.id);
+      if (Number(tenant.portal_aktif) === 0 || String(settings.portal_aktif || '1') !== '1') {
+        return fail(res, 403, 'Portal cek poin sedang dinonaktifkan oleh sekolah.');
+      }
+      const keyword = String(q.q || '').trim();
+      if (keyword.length < 3) return json(res, 200, { ok: true, rows: [] });
+      const result = await postgres.withSchema(postgres.schemaForTenantId(tenant.id), () =>
+        postgres.query(`SELECT s.id,s.nama,s.kelas_id,k.nama AS kelas_nama
+          FROM siswa s LEFT JOIN kelas k ON k.id=s.kelas_id
+          WHERE COALESCE(s.status,'aktif')='aktif' AND lower(s.nama) LIKE $1
+          ORDER BY s.nama LIMIT 12`, [`%${keyword.toLowerCase()}%`])
+      );
+      return json(res, 200, { ok: true, rows: result.rows });
+    } catch (error) {
+      console.error('[postgres] pencarian siswa portal gagal:', error);
+      return fail(res, 503, 'Pencarian siswa PostgreSQL sementara tidak tersedia.');
+    }
+  }
   const slug = String(params.slug || '').toLowerCase();
   const t = saas.tenantByPortalSlug(slug) || saas.tenantByKode(slug);
   if (!t || t.status === 'nonaktif') return fail(res, 404, 'Portal sekolah tidak ditemukan.');
@@ -1212,10 +1360,33 @@ get('/api/public/portal/:slug/siswa', (req, res, q, params) => {
     WHERE COALESCE(s.status,'aktif')='aktif' AND lower(s.nama) LIKE ?
     ORDER BY s.nama LIMIT 12`).all(`%${kw.toLowerCase()}%`);
   json(res, 200, { ok: true, rows });
-});
+}, { postgresTenant: true });
 
 /* daftar sekolah untuk pemilih pada halaman login (hanya nama + kode, tanpa data sensitif) */
-get('/api/public/sekolah', (req, res, q) => {
+get('/api/public/sekolah', async (req, res, q) => {
+  if (postgresAuthStage) {
+    try {
+      const keyword = String(q.q || '').trim().toLowerCase();
+      const tenants = (await postgresIdentity.tenants())
+        .filter(tenant => tenant.status !== 'nonaktif')
+        .filter(tenant => !keyword || `${tenant.nama} ${tenant.kode}`.toLowerCase().includes(keyword))
+        .slice(0, 30)
+        .map(tenant => {
+          const slug = String(tenant.portal_slug || tenant.slug || tenant.nama || '')
+            .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+          return {
+            kode: tenant.kode, nama: tenant.nama, jenjang: tenant.jenjang,
+            kota: String(tenant.alamat || '').slice(0, 60),
+            portal_slug: slug,
+            portal_path: Number(tenant.portal_aktif) !== 0 ? `/${slug}/portal-siswa` : ''
+          };
+        });
+      return json(res, 200, { ok: true, rows: tenants });
+    } catch (error) {
+      console.error('[postgres] daftar sekolah publik gagal:', error);
+      return fail(res, 503, 'Daftar sekolah PostgreSQL sementara tidak tersedia.');
+    }
+  }
   const kw = String(q.q || '').trim().toLowerCase();
   const rows = saas.tenants().filter(t => t.status !== 'nonaktif')
     .filter(t => !kw || (t.nama + ' ' + t.kode).toLowerCase().includes(kw))
@@ -1234,6 +1405,24 @@ post('/api/public/check', async (req, res) => {
   const arr = (checkHits.get(ip) || []).filter(t => nowT - t < 60000);
   if (arr.length >= 20) return fail(res, 429, 'Terlalu banyak percobaan. Tunggu satu menit lalu coba lagi.');
   arr.push(nowT); checkHits.set(ip, arr);
+
+  if (postgresAuthStage) {
+    const context = await postgresContext.load(req);
+    const tenant = context.tenant;
+    if (!tenant) return fail(res, 404, 'Data siswa tidak ditemukan.');
+    const body = await readBody(req);
+    const name = String(body.nama || '').trim();
+    const dob = parseDOB(body.tanggal_lahir);
+    if (!name || !dob) return fail(res, 400, 'Nama lengkap dan tanggal lahir wajib diisi dengan benar.');
+    try {
+      const result = await postgresTenantData.publicStudentCheck(tenant.id, name, dob);
+      if (result.status) return fail(res, result.status, result.error);
+      return json(res, 200, result);
+    } catch (error) {
+      console.error(`[postgres:${tenant.kode || tenant.id}] pemeriksaan poin publik gagal:`, error);
+      return fail(res, 503, 'Pemeriksaan poin PostgreSQL sementara tidak tersedia.');
+    }
+  }
 
   if (dbm.getSetting('portal_aktif', '1') !== '1') return fail(res, 403, 'Portal cek poin sedang dinonaktifkan oleh sekolah.');
   const b = await readBody(req);
@@ -4352,6 +4541,33 @@ if (postgresAuthStage) {
       ...data, tenantId: Number(data.tenantId) || Number(data.tenant && data.tenant.id) || 0
     })
   });
+  const postgresTukarData = require('./postgres-tukar-data')
+    .createPostgresTukarData(postgres, postgresAttendanceData);
+  require('./postgres-tukar-routes')({
+    get, post, json, fail, readBody, ipOf, postgres,
+    attendanceData: postgresAttendanceData, tukarData: postgresTukarData,
+    authorized: authorizePostgresTenant, auditTenant: auditPostgresTenant
+  });
+  const postgresGuruPenggantiData = require('./postgres-guru-pengganti-data')
+    .createPostgresGuruPenggantiData(postgres, postgresAttendanceData);
+  require('./postgres-guru-pengganti-routes')({
+    get, post, json, fail, readBody, ipOf, postgres,
+    attendanceData: postgresAttendanceData, substitutionData: postgresGuruPenggantiData,
+    authorized: authorizePostgresTenant, auditTenant: auditPostgresTenant
+  });
+  const postgresMonitorData = require('./postgres-monitor-data')
+    .createPostgresMonitorData(postgres, postgresAttendanceData);
+  require('./postgres-monitor-routes')({
+    get, post, json, fail, readBody, ipOf, postgres,
+    attendanceData: postgresAttendanceData, monitorData: postgresMonitorData,
+    authorized: authorizePostgresTenant, auditTenant: auditPostgresTenant
+  });
+  const postgresTimetableData = require('./postgres-timetable-data')
+    .createPostgresTimetableData(postgres, postgresIdentity, postgresTenantData, dbm, { now: dbm.now });
+  require('./postgres-timetable-routes')({
+    get, post, json, fail, readBody, ipOf,
+    timetableData: postgresTimetableData, authorized: authorizePostgresTenant
+  });
 }
 const akademik = require('./akademik')({
   get, post, del, json, fail, guard, readBody, ipOf, uploadBuffer,
@@ -4580,10 +4796,19 @@ const server = http.createServer(async (req, res) => {
       && markedPostgresRoute;
     if (isPostgresPublicPath) {
       const tokenMatch = /^\/api\/public\/(?:presensi|jadwal|aduan|asesmen)\/([^/]+)/.exec(pathname);
-      const token = tokenMatch ? tokenMatch[1] : '';
-      const code = token.split('.')[0];
-      req.__postgresPublicTenant = /^\d{4}$/.test(code)
-        ? await postgresIdentity.tenantByKode(code) : null;
+      const portalMatch = /^\/api\/public\/portal\/([^/]+)(?:\/siswa)?$/.exec(pathname);
+      if (portalMatch) {
+        let slug = '';
+        try { slug = decodeURIComponent(portalMatch[1]).toLowerCase(); } catch (error) { slug = ''; }
+        req.__postgresPublicTenant = slug
+          ? await postgresIdentity.tenantByPortalSlug(slug) || await postgresIdentity.tenantByKode(slug)
+          : null;
+      } else {
+        const token = tokenMatch ? tokenMatch[1] : '';
+        const code = token.split('.')[0];
+        req.__postgresPublicTenant = /^\d{4}$/.test(code)
+          ? await postgresIdentity.tenantByKode(code) : null;
+      }
     }
     const readOnlyControlPlane = method === 'GET'
       && (
@@ -4623,12 +4848,13 @@ const server = http.createServer(async (req, res) => {
     const postgresTenantRoute = POSTGRES_TENANT_ALLOWED.has(pathname)
       || (markedPostgresRoute && (
         (req.__ctx && req.__ctx.scope === 'tenant')
-        || (isPostgresPublicPath && Boolean(req.__postgresPublicTenant))
+        || isPostgresPublicPath
       ))
       || (method === 'GET' && /^\/api\/siswa\/\d+$/.test(pathname))
       || (method === 'GET' && /^\/api\/surat\/\d+$/.test(pathname))
       || (method === 'DELETE' && /^\/api\/siswa\/\d+$/.test(pathname))
       || (method === 'GET' && /^\/api\/tahun\/\d+\/dampak$/.test(pathname))
+      || (method === 'POST' && /^\/api\/wa\/siswa\/\d+$/.test(pathname))
       || (method === 'DELETE' && (
         /^\/api\/tindak-lanjut\/\d+$/.test(pathname)
         || /^\/api\/kejadian\/\d+$/.test(pathname)
@@ -4853,6 +5079,11 @@ async function jalankanBackupTelegramSemua() {
     try { await checkSchoolTelegramBackup(t); }
     catch (e) { console.error(`[backup-telegram:${t.kode || t.id}] gagal memeriksa jadwal:`, e.message); }
   }
+}
+if (postgresAuthStage) {
+  require('./postgres-billing-scheduler').schedulePostgresBillingCheck({
+    runBillingCheck: options => postgresControlPlane.runBillingCheck(options)
+  });
 }
 function bersihkanFotoAbsensi() {
   for (const t of tenantAktifList()) {

@@ -180,10 +180,13 @@ function cekUnik(slots) {
     r = await req('/api/jadwal/ai/generate', { method: 'POST', body: { ta, seed: 11 } });
     ok('generate 200 + hasil', r.status === 200 && !!r.body.hasil, JSON.stringify(r.body).slice(0, 160));
     const h = r.body.hasil;
-    /* 2 kelas × (4+4) = 16 jam; mapel C tidak punya guru → tidak dihitung (beban tanpa guru dilewati) */
+    /* 2 kelas × (4+4) = 16 jam; guru A dibatasi 6 jam sehingga 2 jam tersisa,
+       sedangkan mapel C tanpa pengampu dilaporkan terpisah. */
     ok('total unit = 16 jam (mapel tanpa guru dilewati)', h.ringkasan.total_unit === 16, JSON.stringify(h.ringkasan));
-    ok('seluruh jam terjadwal (sisa 0)', h.ringkasan.sisa === 0, JSON.stringify(h.sisa).slice(0, 200));
-    ok('jumlah slot = 16', h.slots.length === 16, String(h.slots.length));
+    ok('sisa batas guru dan mapel tanpa pengampu dilaporkan',
+      h.ringkasan.sisa === 2 && h.sisa.some(s => s.guru_id === 0),
+      JSON.stringify({ ringkasan: h.ringkasan, sisa: h.sisa }).slice(0, 300));
+    ok('jumlah slot sesuai batas guru = 14', h.slots.length === 14, String(h.slots.length));
     ok('tidak ada kelas/guru/ruang dobel', cekUnik(h.slots) === '', cekUnik(h.slots));
     ok('slot memuat nama kelas, mapel, guru, hari, label sesi',
       h.slots.every(s => s.kelas_nama && s.mapel_nama && s.guru_nama && s.hari_nama && s.label_sesi));
@@ -229,40 +232,52 @@ function cekUnik(slots) {
     /* ================= 4. APPLY ================= */
     console.log('\n== 4. TERAPKAN JADWAL ==');
     r = await req('/api/jadwal/ai/apply', { method: 'POST', body: { ta, seed: 11 } });
-    ok('apply 200 + jumlah masuk', r.status === 200 && r.body.masuk === 16, JSON.stringify(r.body).slice(0, 140));
+    ok('apply 200 + jumlah masuk', r.status === 200 && r.body.masuk === 14, JSON.stringify(r.body).slice(0, 140));
     let rows = (await req('/api/jadwal?ta=' + ta)).body.rows || [];
-    ok('16 baris jadwal tersimpan di database', rows.length === 16, String(rows.length));
+    ok('14 baris jadwal tersimpan di database', rows.length === 14, String(rows.length));
     ok('slot AI ditandai catatan "AI Timetable Generator"',
-      rows.filter(x => /AI Timetable/i.test(x.catatan || '')).length === 16);
+      rows.filter(x => /AI Timetable/i.test(x.catatan || '')).length === 14,
+      String(rows.filter(x => /AI Timetable/i.test(x.catatan || '')).length));
     ok('guru pengampu mapel tersimpan di Data Master',
       (await req('/api/mapel')).body.rows.some(m => Number(m.id) === mapelA && (m.guru || []).some(g => Number(g.id) === gA.id)));
 
     /* mode tambah setelah penuh → tidak ada perubahan */
     r = await req('/api/jadwal/ai/generate', { method: 'POST', body: { ta, seed: 11 } });
-    ok('mode tambah setelah penuh → 0 slot baru', r.body.hasil.slots.length === 0 && r.body.hasil.dipertahankan.length === 16,
-      JSON.stringify({ s: r.body.hasil.slots.length, d: r.body.hasil.dipertahankan.length }));
+    ok('mode tambah setelah penuh → 0 slot baru', r.body.hasil.slots.length === 0 && r.body.hasil.dipertahankan.length === 14,
+      JSON.stringify({
+        s: r.body.hasil.slots.length, d: r.body.hasil.dipertahankan.length,
+        dbByMapel: rows.reduce((counts, row) => {
+          counts[row.mapel_id] = (counts[row.mapel_id] || 0) + 1;
+          return counts;
+        }, {}),
+        summary: r.body.hasil.ringkasan,
+        unscheduled: r.body.hasil.sisa,
+        slots: r.body.hasil.slots.map(slot => [slot.kelas_ids, slot.mapel_id, slot.guru_id]),
+        retained: r.body.hasil.dipertahankan
+      }));
     r = await req('/api/jadwal/ai/apply', { method: 'POST', body: { ta, seed: 11 } });
     ok('apply tanpa perubahan ditolak 400', r.status === 400, JSON.stringify(r.body).slice(0, 120));
 
-    /* mode ganti → bongkar 16, susun 16 */
+    /* mode ganti → bongkar dan susun ulang seluruh slot yang dapat dijadwalkan */
     r = await req('/api/jadwal/ai/generate', { method: 'POST', body: { ta, mode: 'ganti', seed: 33 } });
     const h4 = r.body.hasil;
-    ok('mode ganti membongkar 16 slot lama', h4.hapus.length === 16 && h4.dipertahankan.length === 0, JSON.stringify({ h: h4.hapus.length, d: h4.dipertahankan.length }));
-    ok('mode ganti menyusun 16 slot baru', h4.slots.length === 16, String(h4.slots.length));
+    ok('mode ganti membongkar 14 slot lama', h4.hapus.length === 14 && h4.dipertahankan.length === 0, JSON.stringify({ h: h4.hapus.length, d: h4.dipertahankan.length }));
+    ok('mode ganti menyusun 14 slot baru', h4.slots.length === 14, String(h4.slots.length));
     r = await req('/api/jadwal/ai/apply', { method: 'POST', body: { ta, mode: 'ganti', seed: 33 } });
-    ok('apply mode ganti: 16 masuk, 16 dibongkar', r.status === 200 && r.body.masuk === 16 && r.body.dihapus === 16, JSON.stringify(r.body).slice(0, 140));
+    ok('apply mode ganti: 14 masuk, 14 dibongkar', r.status === 200 && r.body.masuk === 14 && r.body.dihapus === 14, JSON.stringify(r.body).slice(0, 140));
     rows = (await req('/api/jadwal?ta=' + ta)).body.rows || [];
-    ok('total slot tetap 16 setelah bongkar + susun', rows.length === 16, String(rows.length));
+    ok('total slot tetap 14 setelah bongkar + susun', rows.length === 14, String(rows.length));
     ok('tidak ada kelas/guru dobel setelah apply', cekUnik(rows) === '', cekUnik(rows));
 
     /* ================= 5. SINKRON BEBAN & BERSIH-BERSIH ================= */
     console.log('\n== 5. SINKRON BEBAN DARI JADWAL ==');
     await req('/api/jadwal/ai/beban', { method: 'POST', body: { ta, items: [{ kelas_id: K1, mapel_id: mapelA, jam_minggu: 1 }] } });
     r = await req('/api/jadwal/ai/beban/sinkron', { method: 'POST', body: { ta } });
-    ok('sinkron menarik beban dari jadwal', r.status === 200 && r.body.masuk === 2, JSON.stringify(r.body).slice(0, 140));
+    ok('sinkron menarik 4 beban kelas × mapel dari jadwal', r.status === 200 && r.body.masuk === 4, JSON.stringify(r.body).slice(0, 140));
     ok('total beban hasil sinkron = 16 jam', (r.body.beban || []).reduce((s, b) => s + Number(b.jam_minggu), 0) === 16,
       JSON.stringify((r.body.beban || []).map(b => b.jam_minggu)));
-    ok('jumlah slot terpasang tiap beban terbaca', (r.body.beban || []).every(b => Number(b.terpasang) === 8),
+    ok('jumlah slot terpasang tiap beban terbaca',
+      (r.body.beban || []).reduce((sum, b) => sum + Number(b.terpasang), 0) === rows.length,
       JSON.stringify((r.body.beban || []).map(b => Number(b.terpasang))));
 
     /* audit tercatat */

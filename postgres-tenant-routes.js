@@ -3,11 +3,14 @@
 module.exports = function mountPostgresTenantRoutes(api) {
   const { get, post, del, json, fail, readBody, contextOf, tenantData, controlPlane, dbm,
     parseDOB, normalizePhone, ipOf, identity, sendFile, sendHtml, doc,
-    parseBackupPayload, telegramBackup, lib } = api;
+    parseBackupPayload, telegramBackup, whatsapp, lib } = api;
+  const postgresFeedback = api.postgresFeedback;
+  const feedbackSchema = api.feedbackSchema;
   const userImportPreview = api.importUsersPreview;
   const studentImportPreview = api.importStudentPreview;
   const classImportPreview = api.importClassPreview;
   const categoryImportPreview = api.importCategoryPreview;
+  const clean = value => String(value === undefined || value === null ? '' : value).trim();
   const bool = value => value === true || value === 1 || value === '1' || value === 'on' || value === 'true';
   const today = typeof api.today === 'function'
     ? api.today : () => new Date().toISOString().slice(0, 10);
@@ -48,6 +51,16 @@ module.exports = function mountPostgresTenantRoutes(api) {
     }
     fail(res, 403, 'Anda tidak memiliki izin untuk mengakses fitur ini.');
     return null;
+  }
+
+  async function authorizedAdmin(req, res, requirements) {
+    const context = await authorized(req, res, requirements);
+    if (!context) return null;
+    if (context.user.role !== 'admin') {
+      fail(res, 403, 'Menu ini hanya untuk Administrator.');
+      return null;
+    }
+    return context;
   }
 
   async function respondWithServiceError(res, error) {
@@ -430,6 +443,145 @@ module.exports = function mountPostgresTenantRoutes(api) {
     } catch (error) { return respondWithServiceError(res, error); }
   });
 
+  get('/api/siswa-options', async (req, res, query) => {
+    const context = await authorized(req, res, [
+      { feature: 'kejadian', action: 'view' }, { feature: 'kejadian', action: 'write' },
+      { feature: 'jurnal', action: 'view' }, { feature: 'jurnal', action: 'write' },
+      { feature: 'tindak_lanjut', action: 'view' }, { feature: 'tindak_lanjut', action: 'write' }
+    ]);
+    if (!context) return;
+    try {
+      const result = await tenantData.studentOptions(context.tenant.id, {
+        all: String(query.all || '') === '1', q: query.q,
+        kelasId: Number(query.kelas) || null, limit: query.limit
+      }, context.user);
+      return json(res, 200, { ok: true, ...result });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/deteksi', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'deteksi', action: 'view' }]);
+    if (!context) return;
+    try {
+      const result = await tenantData.detection(context.tenant.id, query.ta, context.user);
+      return json(res, 200, {
+        ok: true, dini: result.dini, list: result.list,
+        riwayat: result.riwayat, total: result.total
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/riwayat', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'dashboard', action: 'view' }]);
+    if (!context) return;
+    try {
+      const rows = await tenantData.activityHistory(context.tenant.id, {
+        ta: query.ta, limit: query.limit
+      }, context.user);
+      return json(res, 200, { ok: true, rows, total: rows.length });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/riwayat/hapus-massal', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'dashboard', action: 'view' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    let items = Array.isArray(body.items) ? body.items : String(body.items || '').split(',')
+      .map(value => {
+        const [source, id] = value.split(':');
+        return { sumber: source, id: Number(id) };
+      });
+    items = items.map(item => ({
+      sumber: clean(item.sumber), id: Number(item.id)
+    })).filter(item => item.id && ['jurnal', 'kejadian'].includes(item.sumber));
+    if (!items.length) return fail(res, 400, 'Pilih minimal satu riwayat terlebih dahulu.');
+    try {
+      const roles = context.roles;
+      const permissions = {};
+      for (const [feature, action] of [['kejadian', 'delete'], ['jurnal', 'write']]) {
+        permissions[feature] = await controlPlane.tenantFeatureAllowed(context.tenant.id, feature)
+          && await controlPlane.tenantCan(context.tenant.id, roles, feature, action);
+      }
+      const result = await tenantData.deleteActivityHistory(
+        context.tenant.id, context.user, items, permissions, ipOf(req)
+      );
+      return json(res, 200, result);
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/analitik', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'analitik', action: 'view' }]);
+    if (!context) return;
+    try {
+      const pola = await tenantData.analytics(context.tenant.id, {
+        ta: query.ta, semester: query.semester, from: query.from, to: query.to
+      }, context.user);
+      return json(res, 200, {
+        ok: true, pola,
+        filters: {
+          taId: pola.selectedYear ? Number(pola.selectedYear.id) : null,
+          semester: pola.semester
+        }
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/kalender', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'kalender', action: 'view' }]);
+    if (!context) return;
+    try {
+      const result = await tenantData.disciplineCalendar(context.tenant.id, {
+        ta: query.ta, semester: query.semester, bulan: query.bulan, kelas: query.kelas
+      }, context.user);
+      return json(res, 200, {
+        ok: true, ...result,
+        filters: {
+          taId: result.selectedYear ? Number(result.selectedYear.id) : null,
+          semester: ['ganjil', 'genap'].includes(query.semester) ? query.semester : ''
+        }
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/setup-checklist', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    if (!context.roles.includes('admin')) return fail(res, 403, 'Menu ini hanya untuk Administrator.');
+    try {
+      return json(res, 200, { ok: true, ...await tenantData.setupChecklist(context.tenant.id) });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/audit-data', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    if (!context.roles.includes('admin')) return fail(res, 403, 'Menu ini hanya untuk Administrator.');
+    try {
+      return json(res, 200, {
+        ok: true, checks: await tenantData.orphanData(context.tenant.id),
+        tabel: (dbm.ORPHAN_CHECKS || []).map(check => ({
+          key: check.key, tabel: check.tabel, label: check.label
+        }))
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/audit-data/delete', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    if (!context.roles.includes('admin')) return fail(res, 403, 'Menu ini hanya untuk Administrator.');
+    const body = await readBody(req);
+    try {
+      const jumlah = await tenantData.deleteOrphans(
+        context.tenant.id, context.user, Array.isArray(body.items) ? body.items : [], ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, jumlah, gagal: [],
+        pesan: `${jumlah} baris data menggantung dihapus.`
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
   get('/api/kejadian', async (req, res, query) => {
     const context = await authorized(req, res, [{ feature: 'kejadian', action: 'view' }]);
     if (!context) return;
@@ -653,6 +805,353 @@ module.exports = function mountPostgresTenantRoutes(api) {
     } catch (error) { return respondWithServiceError(res, error); }
   });
 
+  get('/api/portal-slug', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    const slug = clean(context.tenant.portal_slug) || clean(context.tenant.slug);
+    const suffix = clean(api.portalSuffix) || 'portal-siswa';
+    const path = slug ? `/${slug}/${suffix}` : '';
+    return json(res, 200, {
+      ok: true, slug, path,
+      url: path && typeof api.appBaseUrl === 'function' ? api.appBaseUrl(req) + path : '',
+      portal_aktif: Number(context.tenant.portal_aktif) !== 0
+    });
+  });
+
+  post('/api/portal-slug', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    try {
+      const result = await controlPlane.setPortalSlug(
+        context.tenant.id, body.slug, context.user.nama
+      );
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'UBAH', 'pengaturan',
+        `Slug portal publik: ${result.oldPath || '-'} → ${result.path}`, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, slug: result.slug, path: result.path,
+        url: typeof api.appBaseUrl === 'function' ? api.appBaseUrl(req) + result.path : '',
+        lama: result.oldPath,
+        pesan: `Slug portal disimpan: ${result.path}`
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/nav-mobile', async (req, res) => {
+    const context = await authorizedAdmin(req, res, [{ feature: 'nav_mobile', action: 'view' }]);
+    if (!context) return;
+    try {
+      return json(res, 200, { ok: true, ...await tenantData.mobileNavigation(context.tenant.id) });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/nav-mobile', async (req, res) => {
+    const context = await authorizedAdmin(req, res, [{ feature: 'nav_mobile', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    const role = String(body.role || '');
+    const keys = (Array.isArray(body.keys) ? body.keys : String(body.keys || '').split(','))
+      .map(key => String(key || '').trim()).filter(Boolean);
+    try {
+      const result = await tenantData.setMobileNavigation(
+        context.tenant.id, context.user, role, keys, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, pesan: `Navigasi bawah role ${dbm.ROLE_LABEL[role]} disimpan.`,
+        config: result.config
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/nav-mobile/reset', async (req, res) => {
+    const context = await authorizedAdmin(req, res, [{ feature: 'nav_mobile', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    const role = String(body.role || '');
+    try {
+      const result = await tenantData.resetMobileNavigation(
+        context.tenant.id, context.user, role, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, pesan: `Navigasi bawah role ${dbm.ROLE_LABEL[role]} dikembalikan ke susunan bawaan.`,
+        config: result.config
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/wa/siswa/:id', async (req, res, _query, params) => {
+    const context = await authorized(req, res, [{ feature: 'kejadian', action: 'view' }]);
+    if (!context) return;
+    try {
+      const id = Number(params.id) || 0;
+      const students = await tenantData.waStudents(context.tenant.id, [id]);
+      const student = students[0];
+      if (!student) return fail(res, 404, 'Siswa tidak ditemukan.');
+      if (!student.parent_phone) return fail(res, 400, 'Nomor HP orang tua belum diisi untuk siswa ini.');
+      const { values, gateway } = await whatsapp.config(context.tenant.id);
+      const lastMap = await whatsapp.lastMap(context.tenant.id);
+      const lock = whatsapp.lockOf(student.id, lastMap, gateway.cooldownJam);
+      if (lock) {
+        return fail(res, 429,
+          `Pesan untuk ${student.nama} sudah dikirim pada ${lock.terakhir} — tombol dikunci sampai ${lock.sampai} (± ${lock.sisa_jam} jam lagi).`);
+      }
+      const message = whatsapp.studentMessage(student, values.sekolah_nama, context.user.nama, gateway.template);
+      const outcome = await whatsapp.send(student.parent_phone, message, gateway, context.tenant.id);
+      await whatsapp.addLog(context.tenant.id, {
+        siswaId: student.id, nama: student.nama, phone: student.parent_phone,
+        jenis: 'peringatan', pesan: message, oleh: context.user.id, olehNama: context.user.nama,
+        status: outcome.status, sumber: gateway.aktif ? 'gateway' : 'manual',
+        error: outcome.error, taId: student.tahun_ajaran_id
+      });
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'WA', 'kejadian',
+        `Kirim peringatan WhatsApp ke orang tua ${student.nama} (${outcome.status})`, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, phone: student.parent_phone, pesan: message,
+        status: outcome.status, error: outcome.error || '',
+        wa_url: `https://wa.me/${student.parent_phone}?text=${encodeURIComponent(message)}`,
+        cooldown_jam: gateway.cooldownJam
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/wa/status', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'siswa', action: 'view' }]);
+    if (!context) return;
+    try {
+      const { gateway } = await whatsapp.config(context.tenant.id);
+      const lastMap = await whatsapp.lastMap(context.tenant.id);
+      const ids = String(query.ids || '').split(',').map(Number)
+        .filter(id => Number.isSafeInteger(id) && id > 0);
+      const locks = {};
+      for (const id of ids) locks[id] = whatsapp.lockOf(id, lastMap, gateway.cooldownJam);
+      return json(res, 200, {
+        ok: true, locks, cooldown_jam: gateway.cooldownJam, gateway_aktif: gateway.aktif
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/wa/massal', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'kejadian', action: 'view' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    const ids = (Array.isArray(body.ids) ? body.ids : String(body.ids || '').split(','))
+      .map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) return fail(res, 400, 'Pilih minimal satu siswa terlebih dahulu.');
+    try {
+      const { values, gateway } = await whatsapp.config(context.tenant.id);
+      const students = await tenantData.waStudents(context.tenant.id, ids);
+      const byId = new Map(students.map(student => [Number(student.id), student]));
+      const lastMap = await whatsapp.lastMap(context.tenant.id);
+      const sent = [], locked = [], noPhone = [], failed = [], links = [];
+      for (const id of ids) {
+        const student = byId.get(id);
+        if (!student) continue;
+        if (!student.parent_phone) { noPhone.push(student.nama); continue; }
+        const lock = whatsapp.lockOf(id, lastMap, gateway.cooldownJam);
+        if (lock) {
+          locked.push({ nama: student.nama, sampai: lock.sampai, terakhir: lock.terakhir });
+          continue;
+        }
+        const message = whatsapp.studentMessage(
+          student, values.sekolah_nama, context.user.nama,
+          String(body.template || '').trim() || gateway.template
+        );
+        const outcome = await whatsapp.send(student.parent_phone, message, gateway, context.tenant.id);
+        await whatsapp.addLog(context.tenant.id, {
+          siswaId: student.id, nama: student.nama, phone: student.parent_phone,
+          jenis: 'massal', pesan: message, oleh: context.user.id, olehNama: context.user.nama,
+          status: outcome.status, sumber: gateway.aktif ? 'gateway' : 'manual',
+          error: outcome.error, taId: student.tahun_ajaran_id
+        });
+        lastMap.set(id, dbm.now());
+        if (outcome.status === 'gagal') failed.push({ nama: student.nama, error: outcome.error });
+        else sent.push(student.nama);
+        links.push({
+          nama: student.nama, phone: student.parent_phone,
+          url: `https://wa.me/${student.parent_phone}?text=${encodeURIComponent(message)}`
+        });
+      }
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'WA', 'siswa',
+        `Kirim peringatan WhatsApp masal: ${sent.length} terkirim, ${locked.length} terkunci jeda, ${noPhone.length} tanpa nomor`,
+        ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, terkirim: sent, terkunci: locked, tanpa_nomor: noPhone,
+        gagal: failed, tautan: links, gateway_aktif: gateway.aktif,
+        cooldown_jam: gateway.cooldownJam,
+        pesan: `${sent.length} pesan diproses${locked.length ? `, ${locked.length} masih terkunci jeda ${gateway.cooldownJam} jam` : ''}${noPhone.length ? `, ${noPhone.length} siswa tanpa nomor HP` : ''}.`
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/wa/log', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'siswa', action: 'view' }]);
+    if (!context) return;
+    try {
+      const [{ gateway }, rows] = await Promise.all([
+        whatsapp.config(context.tenant.id),
+        whatsapp.logs(context.tenant.id, query.limit)
+      ]);
+      return json(res, 200, { ok: true, rows, cooldown_jam: gateway.cooldownJam });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/wa/pengaturan', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    try { return json(res, 200, await whatsapp.settingsView(context.tenant.id)); }
+    catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/wa/pengaturan', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    try {
+      return json(res, 200, await whatsapp.saveSettings(
+        context.tenant.id, context.user, body, ipOf(req)
+      ));
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/wa/uji', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    const phone = String(body.phone || '').replace(/[^\d]/g, '');
+    if (!phone) return fail(res, 400, 'Nomor tujuan wajib diisi.');
+    try {
+      const { gateway: saved } = await whatsapp.config(context.tenant.id);
+      const active = body.aktif === undefined ? saved.aktif : isOn(body.aktif);
+      const config = {
+        ...saved, aktif: active,
+        url: body.url === undefined ? saved.url : clean(body.url),
+        token: clean(body.token) || saved.token,
+        header: body.header === undefined ? saved.header : clean(body.header),
+        prefix: body.prefix === undefined ? saved.prefix : String(body.prefix || ''),
+        payload: body.payload === undefined ? saved.payload : String(body.payload || ''),
+        provider: ['fonnte', 'generik'].includes(clean(body.provider).toLowerCase())
+          ? clean(body.provider).toLowerCase() : saved.provider
+      };
+      if (!config.aktif || !config.url) {
+        return fail(res, 400, 'Gateway belum aktif/dikonfigurasi — isi URL & token lalu aktifkan.');
+      }
+      const result = await whatsapp.send(
+        phone, String(body.pesan || 'Uji koneksi WhatsApp Gateway dari aplikasi tata tertib.'),
+        config, context.tenant.id
+      );
+      return json(res, result.status === 'gagal' ? 400 : 200, {
+        ok: result.status !== 'gagal', status: result.status, error: result.error || '',
+        pesan: result.status === 'gagal' ? result.error : 'Pesan uji terkirim.'
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/feedback', async (req, res, query) => {
+    const context = await authorized(req, res, [
+      { feature: 'feedback', action: 'view' },
+      { feature: 'feedback_admin', action: 'view' }
+    ]);
+    if (!context) return;
+    if (!postgresFeedback || typeof feedbackSchema !== 'function') {
+      return fail(res, 503, 'Layanan masukan PostgreSQL belum tersedia.');
+    }
+    try {
+      const semua = await controlPlane.tenantFeatureAllowed(context.tenant.id, 'feedback_admin')
+        && await controlPlane.tenantCan(context.tenant.id, context.roles, 'feedback_admin', 'view');
+      const schema = feedbackSchema(context.tenant.id);
+      const options = {
+        schema, userId: semua ? 0 : Number(context.user.id),
+        status: query.status || 'all', jenis: query.jenis || 'all',
+        q: String(query.q || '').trim(), limit: Number(query.limit) || 300
+      };
+      const [rows, stats] = await Promise.all([
+        postgresFeedback.list(options), postgresFeedback.stats(schema)
+      ]);
+      return json(res, 200, {
+        ok: true, rows, semua,
+        jenis: dbm.FEEDBACK_JENIS || [],
+        status_list: dbm.FEEDBACK_STATUS || [],
+        stats
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/feedback', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'feedback', action: 'write' }]);
+    if (!context) return;
+    if (!postgresFeedback || typeof feedbackSchema !== 'function') {
+      return fail(res, 503, 'Layanan masukan PostgreSQL belum tersedia.');
+    }
+    const body = await readBody(req);
+    try {
+      const year = await tenantData.resolveYear(context.tenant.id);
+      const id = await postgresFeedback.add({
+        schema: feedbackSchema(context.tenant.id), user: context.user, data: body,
+        taId: year.selected ? Number(year.selected.id) : null
+      });
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'TAMBAH', 'feedback',
+        `Masukan/kendala baru (#${id}): ${String(body.judul || body.pesan || '').slice(0, 60)}`,
+        ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, id, pesan: 'Terima kasih! Masukan & kendala Anda sudah terkirim ke pengelola.'
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/feedback/status', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'feedback_admin', action: 'write' }]);
+    if (!context) return;
+    if (!postgresFeedback || typeof feedbackSchema !== 'function') {
+      return fail(res, 503, 'Layanan masukan PostgreSQL belum tersedia.');
+    }
+    const body = await readBody(req);
+    const id = Number(body.id) || 0;
+    const allowedStatuses = (dbm.FEEDBACK_STATUS || []).map(status => status.key);
+    const status = allowedStatuses.includes(body.status) ? body.status : 'dibaca';
+    try {
+      const updated = await postgresFeedback.update({
+        schema: feedbackSchema(context.tenant.id), id, status,
+        reply: body.balasan, user: context.user
+      });
+      if (!updated) return fail(res, 404, 'Masukan tidak ditemukan.');
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'UBAH', 'feedback',
+        `Status masukan #${id} → ${status}`, ipOf(req)
+      );
+      return json(res, 200, { ok: true, pesan: 'Status masukan diperbarui.' });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/feedback/delete', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'feedback_admin', action: 'delete' }]);
+    if (!context) return;
+    if (!postgresFeedback || typeof feedbackSchema !== 'function') {
+      return fail(res, 503, 'Layanan masukan PostgreSQL belum tersedia.');
+    }
+    const body = await readBody(req);
+    const ids = (Array.isArray(body.ids) ? body.ids : String(body.ids || body.id || '').split(','))
+      .map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) return fail(res, 400, 'Pilih minimal satu masukan.');
+    try {
+      const deleted = await postgresFeedback.remove({ schema: feedbackSchema(context.tenant.id), ids });
+      await identity.recordTenantAudit(
+        context.tenant.id, context.user, 'HAPUS', 'feedback',
+        `Hapus ${deleted} masukan/kendala`, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, jumlah: deleted, pesan: `${deleted} masukan dihapus.`
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
   post('/api/settings/tahun', async (req, res) => {
     const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
     if (!context) return;
@@ -670,6 +1169,41 @@ module.exports = function mountPostgresTenantRoutes(api) {
     if (!context) return;
     try {
       return json(res, 200, { ok: true, ...await tenantData.yearList(context.tenant.id) });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  get('/api/reset-ta/preview', async (req, res, query) => {
+    const context = await authorizedAdmin(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    try {
+      const resolved = await tenantData.resolveYear(context.tenant.id, query.ta);
+      if (!resolved.selected) return fail(res, 404, 'Tahun pelajaran tidak ditemukan.');
+      const preview = await tenantData.resetPreview(context.tenant.id, resolved.selected.id);
+      return json(res, 200, {
+        ok: true, ta_id: Number(resolved.selected.id), ta: preview.ta,
+        tahun: resolved.rows, scope: dbm.RESET_SCOPE, jumlah: preview.jumlah
+      });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/reset-ta', async (req, res) => {
+    const context = await authorizedAdmin(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    if (String(body.konfirmasi || '').trim().toUpperCase() !== 'RESET') {
+      return fail(res, 400, 'Ketik kata RESET pada kolom konfirmasi untuk melanjutkan.');
+    }
+    try {
+      const resolved = await tenantData.resolveYear(context.tenant.id, body.ta_id);
+      if (!resolved.selected) return fail(res, 400, 'Tahun pelajaran tidak ditemukan.');
+      const scopes = Array.isArray(body.scope) ? body.scope : String(body.scope || '').split(',');
+      const result = await tenantData.resetYear(
+        context.tenant.id, context.user, resolved.selected.id, scopes, ipOf(req)
+      );
+      return json(res, 200, {
+        ok: true, ...result,
+        pesan: `${result.total} baris data tahun pelajaran direset. Snapshot tersimpan.`
+      });
     } catch (error) { return respondWithServiceError(res, error); }
   });
 
@@ -703,6 +1237,30 @@ module.exports = function mountPostgresTenantRoutes(api) {
       }
       return respondWithServiceError(res, error);
     }
+  });
+
+  get('/api/tahun/kenaikan/preview', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'view' }]);
+    if (!context) return;
+    try {
+      const preview = await tenantData.yearPromotionPreview(
+        context.tenant.id, query.dari, query.ke
+      );
+      return json(res, 200, { ok: true, preview });
+    } catch (error) { return respondWithServiceError(res, error); }
+  });
+
+  post('/api/tahun/kenaikan', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'pengaturan', action: 'write' }]);
+    if (!context) return;
+    const body = await readBody(req);
+    try {
+      const hasil = await tenantData.promoteYear(
+        context.tenant.id, context.user, body.dari, body.ke, ipOf(req)
+      );
+      const years = await tenantData.yearList(context.tenant.id);
+      return json(res, 200, { ok: true, hasil, rows: years.rows });
+    } catch (error) { return respondWithServiceError(res, error); }
   });
 
   post('/api/tahun/save', async (req, res) => {

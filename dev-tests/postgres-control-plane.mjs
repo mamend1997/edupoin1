@@ -722,6 +722,14 @@ test('PostgreSQL control plane serves imported dashboard, tenant list, stats, an
     });
     assert.deepEqual(tenantSettings, { sekolah_nama: 'SMK Contoh Diperbarui', sekolah_alamat: 'Alamat baru' });
 
+    const portalSlug = await controlPlane.setPortalSlug(401, 'smk-portal-baru', 'Admin Sekolah');
+    assert.equal(portalSlug.path, '/smk-portal-baru/portal-siswa');
+    assert.equal(portalSlug.oldPath, '/smk-baru/portal-siswa');
+    await assert.rejects(
+      () => controlPlane.setPortalSlug(401, 'sma-uji', 'Admin Sekolah'),
+      /sudah dipakai sekolah lain/
+    );
+
     await identity.sessionSave('tenant-session-to-clear', {
       scope: 'tenant', userId: 1, tenantId: 401, ua: 'test-agent'
     });

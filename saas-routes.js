@@ -1656,9 +1656,11 @@ module.exports = function mount(apiCtx) {
   }, SAAS);
 
   /* ---------- konfigurasi AI Tutorial edupoin ---------- */
-  get('/api/super/ai-config', (req, res) => {
+  get('/api/super/ai-config', async (req, res) => {
     if (!guardSuper(req, res)) return;
-    const config = saas.assistantConfig();
+    const config = api.postgresAuthStage
+      ? await api.postgresControlPlane.assistantConfig()
+      : saas.assistantConfig();
     json(res, 200, {
       ok: true,
       api_key_set: !!config.apiKey,
@@ -1704,16 +1706,32 @@ module.exports = function mount(apiCtx) {
       return fail(res, 400, 'Nama model tidak valid.');
     }
 
-    if (apiKey) saas.setSetting('edupoin_ai_api_key', apiKey);
-    if (bool(b.api_key_clear)) saas.setSetting('edupoin_ai_api_key', '');
-    if (fallbackApiKey) saas.setSetting('edupoin_ai_fallback_api_key', fallbackApiKey);
-    if (bool(b.fallback_api_key_clear)) saas.setSetting('edupoin_ai_fallback_api_key', '');
-    if (has('base_url')) saas.setSetting('edupoin_ai_base_url', baseUrl);
-    if (has('model')) saas.setSetting('edupoin_ai_model', model);
-    if (has('fallback_base_url')) saas.setSetting('edupoin_ai_fallback_base_url', fallbackBaseUrl);
-    if (has('fallback_model')) saas.setSetting('edupoin_ai_fallback_model', fallbackModel);
-    saas.logAudit(admin.nama, 'UBAH KONFIGURASI AI', 'assistant', 'Pengaturan AI Tutorial edupoin diperbarui');
-    const config = saas.assistantConfig();
+    const updates = {};
+    if (apiKey) updates.edupoin_ai_api_key = apiKey;
+    if (bool(b.api_key_clear)) updates.edupoin_ai_api_key = '';
+    if (fallbackApiKey) updates.edupoin_ai_fallback_api_key = fallbackApiKey;
+    if (bool(b.fallback_api_key_clear)) updates.edupoin_ai_fallback_api_key = '';
+    if (has('base_url')) updates.edupoin_ai_base_url = baseUrl;
+    if (has('model')) updates.edupoin_ai_model = model;
+    if (has('fallback_base_url')) updates.edupoin_ai_fallback_base_url = fallbackBaseUrl;
+    if (has('fallback_model')) updates.edupoin_ai_fallback_model = fallbackModel;
+    if (api.postgresAuthStage) {
+      if (Object.keys(updates).length) {
+        await api.postgresControlPlane.setSettings(updates, {
+          oleh: admin.nama,
+          aksi: 'UBAH KONFIGURASI AI',
+          modul: 'assistant',
+          detail: 'Pengaturan AI Tutorial edupoin diperbarui',
+          ip: api.ipOf(req)
+        });
+      }
+    } else {
+      for (const [key, value] of Object.entries(updates)) saas.setSetting(key, value);
+      saas.logAudit(admin.nama, 'UBAH KONFIGURASI AI', 'assistant', 'Pengaturan AI Tutorial edupoin diperbarui');
+    }
+    const config = api.postgresAuthStage
+      ? await api.postgresControlPlane.assistantConfig()
+      : saas.assistantConfig();
     json(res, 200, {
       ok: true,
       pesan: 'Pengaturan AI Tutorial edupoin disimpan.',

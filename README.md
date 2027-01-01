@@ -208,7 +208,9 @@ diuji, dan log hasilnya disimpan di PostgreSQL. Pemeriksaan billing yang dijalan
 Super Admin membuat invoice dan menangguhkan akun kedaluwarsa secara idempoten; pengingat H-7 dan
 notifikasi penangguhan dikirim lewat gateway PostgreSQL jika aktif. Pengingat H-7 hanya ditandai
 terkirim setelah provider menerima pesan dan dapat dicoba ulang setelah gagal; balasan tiket belum
-mengirim WhatsApp. Pemeriksaan billing otomatis terjadwal belum dialihkan. Provisioning/penghapusan permanen tenant membuat schema terisolasi,
+mengirim WhatsApp. Dalam mode PostgreSQL, pemeriksaan billing otomatis berjalan saat startup dan
+setiap menit, dengan pencegahan overlap dalam satu proses serta pencatatan error eksplisit.
+Provisioning/penghapusan permanen tenant membuat schema terisolasi,
 master seed lengkap, dan satu akun admin dalam transaksi; penghapusan permanen menghapus schema,
 metadata terkait, dan sesi secara transaksional. Backup/restore dan rute operasional lain yang belum
 dialihkan tetap mengembalikan 503 agar tidak membaca atau menulis SQLite secara tidak sengaja.
@@ -223,8 +225,9 @@ menulis schema tenant PostgreSQL dengan pemeriksaan akses. Template, pratinjau b
 PostgreSQL, dan commit transaksional untuk impor siswa, kelas, serta kategori poin juga sudah
 dialihkan; commit memvalidasi ulang kelas/wali/duplikat dan menulis audit. Pengaturan dasar, navigasi, dan
 pemilihan tahun pelajaran aktif juga tersimpan di PostgreSQL. Daftar serta pembuatan/perubahan
-tahun pelajaran dasar telah dialihkan; salin periodik/kenaikan kelas tetap ditolak secara eksplisit
-hingga proses tersebut dimigrasikan. Pratinjau dampak dan penghapusan tahun nonaktif juga berjalan
+tahun pelajaran, pratinjau kenaikan kelas, promosi siswa, kelulusan tingkat akhir, salin periodik
+kelas tanpa memindahkan siswa pada tahun nonaktif, dan snapshot/audit promosi kini berjalan
+transaksional di PostgreSQL. Pratinjau dampak dan penghapusan tahun nonaktif juga berjalan
 di PostgreSQL; penghapusan dengan data terkait memerlukan konfirmasi paksa dan menyimpan snapshot
 sebelum transaksi, termasuk data jadwal/absensi turunannya. Kotak Sampah PostgreSQL mendukung daftar, pemulihan, dan
 penghapusan permanen dengan audit serta validasi konflik saat pemulihan. Penghapusan kategori
@@ -251,18 +254,28 @@ pengaturan dan pengiriman WA rekap Wali Kelas memakai PostgreSQL. Scheduler Post
 ALFA otomatis dan rekap WA Wali Kelas; scheduler WA kelas legacy berbasis SQLite tidak berjalan
 dalam mode ini. Kanal aduan, layanan BK, asesmen, bank soal, analisis, import/export, dan dokumen
 BK/asesmen juga memakai PostgreSQL dengan validasi token publik, identitas, RBAC, dan isolasi tenant.
+Monitoring KBM, pratinjau alur absensi/jurnal/dokumentasi, serta penonaktifan satu atau banyak rentang
+KBM juga membaca dan menulis PostgreSQL tenant secara transaksional; kegagalan koneksi atau skema
+mengembalikan error tanpa beralih ke SQLite. Pengajuan dan keputusan tukar jadwal hari yang sama
+maupun lintas hari karena sakit/izin, guru efektif, riwayat, dan permintaan pembatalan juga memakai
+PostgreSQL tenant dengan validasi sesi, transaksi, otorisasi, dan audit.
+Daftar/riwayat guru pengganti, kandidat, penunjukan, pembatalan, pemulihan status izin guru asal,
+serta pembersihan presensi/jurnal pengganti juga telah dialihkan ke PostgreSQL tenant.
+AI timetable kini membaca konfigurasi dan master tenant PostgreSQL, menyimpan batasan guru/beban/ruang,
+membuat pratinjau, dan menerapkan jadwal secara transaksional dengan cascade absensi, validasi bentrok,
+audit, serta fail-closed. Generator legacy juga mempertahankan slot lama saat mode tambah (termasuk
+`kelas_ids` yang sudah berbentuk array) sehingga pengulangan pratinjau tidak membuat slot duplikat.
 Kalender Akademik sudah mendukung daftar, simpan massal per rentang/hari, hapus satu/rentang,
 pengaturan semester/warna/pengawas, serta cetak/PDF, ekspor Excel, dan ekspor Word dari schema tenant
 PostgreSQL. Seluruh dokumen memakai sumber data dan identitas sekolah PostgreSQL yang sama, memeriksa
-izin lihat kalender, dan mencatat audit tenant; kegagalan database tetap fail-closed. Fitur akademik
-terkait lain yang belum dipindah (mis. monitor
-KBM, tukar jadwal, dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin
-kelas juga belum dialihkan.
+izin lihat kalender, dan mencatat audit tenant; kegagalan database tetap fail-closed.
 Mode ini **bukan cutover dan tidak boleh dipakai untuk deployment pengguna**. Tes `postgres-auth`
 dan `postgres-control-plane` memakai PGlite dengan schema yang sama; tes billing mencakup checkout,
 pelunasan sandbox, serta webhook Kasera bertanda tangan dan deduplikasi. `npm run test:migrate:postgres`
-mencakup tes CRUD tenant, jadwal, kalender akademik, absensi, rekap, BK/asesmen, dan backup/restore
-PostgreSQL.
+mencakup tes CRUD tenant, promosi/salin kelas, jadwal, kalender akademik, AI timetable, absensi,
+monitoring KBM, tukar jadwal, guru pengganti, rekap, BK/asesmen, dan backup/restore PostgreSQL. Tes akademik baru mencakup transaksi,
+otorisasi, audit, pemulihan/pembersihan data turunan, alur same-day/lintas-hari, pratinjau, serta
+fail-closed saat tabel tenant tidak tersedia.
 Tes PGlite belum menggantikan validasi baca/tulis terhadap data impor Dokploy. Probe read-only
 terakhir ke database Dokploy gagal dengan `ENOTFOUND`; koneksi target harus berhasil sebelum cutover.
 

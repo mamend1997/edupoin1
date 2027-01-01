@@ -487,6 +487,7 @@ module.exports = function mount(api) {
   };
 
   const kelasIdsOf = (row) => {
+    if (Array.isArray(row.kelas_ids)) return row.kelas_ids.map(Number).filter(Boolean);
     try { const v = JSON.parse(row.kelas_ids || '[]'); return Array.isArray(v) ? v.map(Number).filter(Boolean) : []; }
     catch (e) { return []; }
   };
@@ -589,7 +590,15 @@ module.exports = function mount(api) {
   post('/api/jadwal/ai/ruang', async (req, res) => {
     const user = guard(req, res, 'jadwal', 'write'); if (!user) return;
     const b = await readBody(req);
-    const out = dbm.jadwalRuangSave(b || {}, user);
+    let out;
+    try {
+      out = dbm.jadwalRuangSave(b || {}, user);
+    } catch (error) {
+      if (Number(error && error.statusCode) >= 400 && Number(error.statusCode) < 500) {
+        return fail(res, Number(error.statusCode), error.message);
+      }
+      throw error;
+    }
     json(res, 200, { ok: true, ...out, ruang: dbm.jadwalRuangRows() });
   });
 

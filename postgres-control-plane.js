@@ -366,6 +366,45 @@ function createPostgresControlPlane(postgres, identity, options = {}) {
     return decorateTenant(await identity.tenantById(current.id), packages, settings);
   }
 
+  async function setPortalSlug(id, rawSlug, oleh = 'Sistem') {
+    const tenant = await identity.tenantById(id);
+    if (!tenant) throw new Error('Sekolah tidak ditemukan.');
+    const slug = clean(rawSlug).toLowerCase();
+    if (!slug) throw new Error('Slug portal wajib diisi.');
+    if (slug.length < 3) throw new Error('Slug portal minimal 3 karakter.');
+    if (slug.length > 40) throw new Error('Slug portal maksimal 40 karakter.');
+    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(slug)) {
+      throw new Error('Slug portal hanya boleh huruf kecil, angka, dan tanda hubung (tanpa spasi).');
+    }
+    if (/--/.test(slug)) throw new Error('Slug portal tidak boleh memuat dua tanda hubung berturut-turut.');
+    if (typeof options.slugIsReserved === 'function' && options.slugIsReserved(slug)) {
+      throw new Error(`"${slug}" dipakai jalur aplikasi — pilih slug lain.`);
+    }
+    const duplicate = await identity.tenantByPortalSlug(slug);
+    if (duplicate && Number(duplicate.id) !== Number(tenant.id)) {
+      throw new Error(`Slug "${slug}" sudah dipakai sekolah lain (${duplicate.nama}).`);
+    }
+    const oldSlug = clean(tenant.portal_slug) || clean(tenant.slug);
+    const timestamp = options.now();
+    await postgres.transaction(async () => {
+      await postgres.query(
+        'UPDATE tenants SET portal_slug=$1,updated_at=$2 WHERE id=$3',
+        [slug, timestamp, tenant.id]
+      );
+      await postgres.query(
+        `INSERT INTO saas_audit(oleh,aksi,modul,detail,created_at)
+         VALUES($1,$2,$3,$4,$5)`,
+        [clean(oleh) || 'Sistem', 'UBAH SLUG PORTAL', 'sekolah',
+          `${tenant.nama} (${tenant.kode}) → /${slug}/${options.portalSuffix || 'portal-siswa'}`, timestamp]
+      );
+    });
+    const suffix = clean(options.portalSuffix) || 'portal-siswa';
+    return {
+      slug, path: `/${slug}/${suffix}`,
+      oldPath: oldSlug ? `/${oldSlug}/${suffix}` : ''
+    };
+  }
+
   async function createTenant(data = {}, oleh = 'Super Admin') {
     const dbm = options.dbm;
     if (!dbm || !Array.isArray(dbm.JENJANG) || !Array.isArray(dbm.ROLES)
@@ -1733,6 +1772,31 @@ function createPostgresControlPlane(postgres, identity, options = {}) {
     });
   }
 
+  async function assistantConfig() {
+    const stored = await identity.settings();
+    const envKey = clean(process.env.EDUPOIN_AI_API_KEY);
+    const storedKey = clean(stored.edupoin_ai_api_key);
+    const envFallbackKey = clean(process.env.EDUPOIN_AI_FALLBACK_API_KEY);
+    const storedFallbackKey = clean(stored.edupoin_ai_fallback_api_key);
+    return {
+      apiKey: envKey || storedKey,
+      envKeySet: Boolean(envKey),
+      storedKeySet: Boolean(storedKey),
+      apiKeySource: envKey ? 'environment' : (storedKey ? 'super_admin' : ''),
+      baseUrl: clean(process.env.EDUPOIN_AI_BASE_URL || stored.edupoin_ai_base_url)
+        || 'https://api.openai.com/v1',
+      model: clean(process.env.EDUPOIN_AI_MODEL || stored.edupoin_ai_model) || 'gpt-4o-mini',
+      fallbackApiKey: envFallbackKey || storedFallbackKey,
+      fallbackEnvKeySet: Boolean(envFallbackKey),
+      fallbackStoredKeySet: Boolean(storedFallbackKey),
+      fallbackApiKeySource: envFallbackKey ? 'environment' : (storedFallbackKey ? 'super_admin' : ''),
+      fallbackBaseUrl: clean(process.env.EDUPOIN_AI_FALLBACK_BASE_URL || stored.edupoin_ai_fallback_base_url)
+        || 'https://api.groq.com/openai/v1',
+      fallbackModel: clean(process.env.EDUPOIN_AI_FALLBACK_MODEL || stored.edupoin_ai_fallback_model)
+        || 'llama-3.3-70b-versatile'
+    };
+  }
+
   async function recordAudit(oleh, aksi, modul, detail) {
     await postgres.withSchema('public', () => postgres.query(
       'INSERT INTO saas_audit(oleh,aksi,modul,detail,created_at) VALUES($1,$2,$3,$4,$5)',
@@ -2330,7 +2394,7 @@ function createPostgresControlPlane(postgres, identity, options = {}) {
     branding, paketList, tenantList, tenantDetail, tenantPublicInfo, tenantNameExists,
     tenantSignupDetails, tenantStats, dashboard,
     savePaket, deletePaket, togglePaket,
-    updateTenant, createTenant, deleteTenantPermanent,
+    updateTenant, setPortalSlug, createTenant, deleteTenantPermanent,
     setTenantStatus, extendTenant, setTenantDomain, checkTenantDomain,
     setTenantPassword, updateAdminSelf, adminProfile,
     tagihanList, pembayaranList, ensureTagihan, verifikasiPembayaran, tenantCan,
@@ -2339,7 +2403,7 @@ function createPostgresControlPlane(postgres, identity, options = {}) {
     kaseraEvents, kaseraHandleWebhook, waConfig, waSend, waLogList,
     runBillingCheck, setSettings, auditList, menuDefault, saveMenuDefault,
     tenantFeatureAllowed,
-    recordAudit, tiketList, tiketDetail, tiketBuat, tiketBalas, pengumumanList, pengumumanSave,
+    recordAudit, assistantConfig, tiketList, tiketDetail, tiketBuat, tiketBalas, pengumumanList, pengumumanSave,
     pengumumanDelete, panduanList, panduanSave, panduanDelete,
     dumpControlPlane, restoreControlPlane, backupLogList, backupLog, databaseSizes
   });

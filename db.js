@@ -3941,7 +3941,11 @@ function jadwalRuangSave(data = {}, user) {
   const catatan = String(data.catatan === undefined ? '' : data.catatan).trim().slice(0, 200);
   const id = Number(data.id) || 0;
   const dup = db.prepare('SELECT id FROM jadwal_ruang WHERE lower(nama)=lower(?) AND id<>?').get(nama, id);
-  if (dup) throw new Error(`Ruang "${nama}" sudah ada.`);
+  if (dup) {
+    const error = new Error(`Ruang "${nama}" sudah ada.`);
+    error.statusCode = 400;
+    throw error;
+  }
   if (id) {
     const lama = db.prepare('SELECT nama FROM jadwal_ruang WHERE id=?').get(id);
     if (!lama) throw new Error('Ruang tidak ditemukan.');
