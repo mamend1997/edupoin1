@@ -174,6 +174,75 @@ eksplisit, tidak ada fallback otomatis ke SQLite yang dapat membuat split-brain.
 isolasi service dengan `npm run test:migrate:postgres`; tes ini memakai PGlite, bukan server
 PostgreSQL Dokploy.
 
+Jalur autentikasi bertahap dapat diuji dengan `POSTGRES_AUTH_STAGE=1` setelah `DATABASE_URL`
+menunjuk ke database hasil impor. Mode ini memakai lookup akun, sesi, bootstrap Super Admin,
+dashboard dan daftar/detail tenant, pembaruan profil Super Admin, serta perubahan status/reset sandi/nonaktif tenant,
+paket, menu default (termasuk penerapan lintas schema tenant), legal, branding & kebijakan pendaftaran,
+konfigurasi branding login publik,
+tiket, pengumuman/maintenance, panduan, dan audit lewat PostgreSQL.
+Pendaftaran mandiri beserta verifikasi OTP kini memakai pengaturan PostgreSQL, gateway WhatsApp
+PostgreSQL, provisioning tenant, dan sesi login otomatis; token OTP serta penghitung anti-spam masih
+disimpan dalam memori proses seperti perilaku sebelumnya.
+Panel pembayaran PostgreSQL dapat melihat pembayaran, membuat tagihan manual, dan memverifikasi atau
+menolak pembayaran; akun sekolah dapat melihat info langganan, mengajukan pembayaran manual maupun
+gateway, memeriksa status, dan menyelesaikan simulasi sandbox. Callback gateway dan webhook Kasera
+bertanda tangan serta idempoten juga diproses di PostgreSQL. Pengaturan QRIS platform dibaca/disimpan
+di PostgreSQL dan kredensial tetap disamarkan. Gateway WhatsApp Super Admin dapat dikonfigurasi,
+diuji, dan log hasilnya disimpan di PostgreSQL. Pemeriksaan billing yang dijalankan melalui endpoint
+Super Admin membuat invoice dan menangguhkan akun kedaluwarsa secara idempoten; pengingat H-7 dan
+notifikasi penangguhan dikirim lewat gateway PostgreSQL jika aktif. Pengingat H-7 hanya ditandai
+terkirim setelah provider menerima pesan dan dapat dicoba ulang setelah gagal; balasan tiket belum
+mengirim WhatsApp. Pemeriksaan billing otomatis terjadwal belum dialihkan. Provisioning/penghapusan permanen tenant membuat schema terisolasi,
+master seed lengkap, dan satu akun admin dalam transaksi; penghapusan permanen menghapus schema,
+metadata terkait, dan sesi secara transaksional. Backup/restore dan rute operasional lain yang belum
+dialihkan tetap mengembalikan 503 agar tidak membaca atau menulis SQLite secara tidak sengaja.
+Perpanjangan manual tenant serta pengaturan/pemeriksaan domain custom tenant dan Super Admin juga
+berjalan di PostgreSQL, termasuk validasi domain duplikat dan pencatatan hasil pemeriksaan DNS.
+portal tiket PostgreSQL mendukung daftar, pembuatan, dan balasan dua arah dengan pembatasan tenant.
+Bootstrap tenant, master/form-master, daftar/detail/simpan siswa, daftar/simpan kelas, serta
+daftar/simpan kategori, daftar/pencatatan kejadian, buku penghubung (jurnal), dan catatan tindak
+lanjut siswa, pemindahan kelas massal dan penghapusan siswa dengan arsip riwayat ke Kotak Sampah,
+manajemen akun/izin (termasuk impor), serta profil akun sekolah sudah membaca dan
+menulis schema tenant PostgreSQL dengan pemeriksaan akses. Template, pratinjau berbasis katalog
+PostgreSQL, dan commit transaksional untuk impor siswa, kelas, serta kategori poin juga sudah
+dialihkan; commit memvalidasi ulang kelas/wali/duplikat dan menulis audit. Pengaturan dasar, navigasi, dan
+pemilihan tahun pelajaran aktif juga tersimpan di PostgreSQL. Daftar serta pembuatan/perubahan
+tahun pelajaran dasar telah dialihkan; salin periodik/kenaikan kelas tetap ditolak secara eksplisit
+hingga proses tersebut dimigrasikan. Pratinjau dampak dan penghapusan tahun nonaktif juga berjalan
+di PostgreSQL; penghapusan dengan data terkait memerlukan konfirmasi paksa dan menyimpan snapshot
+sebelum transaksi, termasuk data jadwal/absensi turunannya. Kotak Sampah PostgreSQL mendukung daftar, pemulihan, dan
+penghapusan permanen dengan audit serta validasi konflik saat pemulihan. Penghapusan kategori
+tunggal/massal dan penghapusan kelas tunggal/massal juga telah dialihkan; kelas dengan siswa aktif
+ditolak dan data kelas yang dihapus masuk Kotak Sampah. Kategori otomatis absensi tetap dilindungi.
+Pengaturan jenjang/format tingkat dan penerapan remap nama kelas berjalan transaksional di PostgreSQL.
+Daftar/hapus berkas, statistik kuota, dan metadata hasil unggahan tenant juga memakai PostgreSQL; objek
+tetap disimpan pada layanan media yang dikonfigurasi atau sebagai data URL pada mode lokal. Rekap poin
+siswa (daftar, cetak, ekspor Excel/Word, dan surat panggilan/SP) membaca/menulis PostgreSQL dan menulis audit tenant.
+Endpoint backup tenant JSON/ZIP/info/restore dan Telegram, serta backup/restore Super Admin lintas
+schema, juga memakai PostgreSQL. Restore membuat snapshot sebelum transaksi, membatasi jumlah baris,
+meredaksi kredensial pada arsip, memulihkan sequence identity, dan menghapus sesi setelah pemulihan.
+Mode `POSTGRES_AUTH_STAGE` masih fail-closed untuk endpoint operasional lain yang belum dimigrasikan;
+scheduler tenant berbasis SQLite juga dinonaktifkan pada mode ini agar tidak menulis data lama.
+Pengaturan jadwal/absensi, matriks jadwal, slot tambah/ubah/pindah/duplikat/hapus, desain cetak,
+impor/ekspor/cetak dan tautan publik jadwal kini memakai schema tenant PostgreSQL.
+Master mata pelajaran mendukung daftar, simpan, hapus dengan pratinjau dampak/cascade lintas tahun
+ajaran, serta template, pratinjau berbasis katalog PostgreSQL, dan commit impor transaksional.
+Check-in dan jurnal guru, alur presensi siswa termasuk token publik, poin otomatis, agenda guru,
+rekap presensi siswa/guru, rekap bulanan, peringkat, hapus riwayat dengan PIN/snapshot, serta
+pengaturan dan pengiriman WA rekap Wali Kelas memakai PostgreSQL. Scheduler PostgreSQL menjalankan
+ALFA otomatis dan rekap WA Wali Kelas; scheduler WA kelas legacy berbasis SQLite tidak berjalan
+dalam mode ini. Kanal aduan, layanan BK, asesmen, bank soal, analisis, import/export, dan dokumen
+BK/asesmen juga memakai PostgreSQL dengan validasi token publik, identitas, RBAC, dan isolasi tenant.
+Fitur akademik terkait lain yang belum dipindah (mis. kalender akademik, monitor KBM, target jam guru,
+tukar jadwal dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin kelas juga
+belum dialihkan.
+Mode ini **bukan cutover dan tidak boleh dipakai untuk deployment pengguna**. Tes `postgres-auth`
+dan `postgres-control-plane` memakai PGlite dengan schema yang sama; tes billing mencakup checkout,
+pelunasan sandbox, serta webhook Kasera bertanda tangan dan deduplikasi. `npm run test:migrate:postgres`
+mencakup tes CRUD tenant, jadwal, absensi, rekap, BK/asesmen, dan backup/restore PostgreSQL.
+Tes PGlite belum menggantikan validasi baca/tulis terhadap data impor Dokploy. Probe read-only
+terakhir ke database Dokploy gagal dengan `ENOTFOUND`; koneksi target harus berhasil sebelum cutover.
+
 **Pilot feedback bukan migrasi penuh dan belum membuktikan kompatibilitas Dokploy.**
 Jangan arahkan deployment aktif ke PostgreSQL sebelum data sudah diimpor dan seluruh domain,
 autentikasi/control plane, backup/restore, serta migrasi schema selesai diuji terhadap PostgreSQL

@@ -18,7 +18,9 @@ const crypto = require('crypto');
 module.exports = function mount(apiCtx) {
   const {
     get, post, json, fail, readBody, readRaw, guardSuper, guardTenant, ipOf,
-    lib, saas, dbm, path, fs, appBaseUrl
+    lib, saas, dbm, path, fs, appBaseUrl,
+    postgresAuth, postgresAuthStage, postgresControlPlane,
+    createPostgresSuperSession, createPostgresTenantSession
   } = apiCtx;
   const db = dbm.db;
   const TENANT_DIR = path.join(__dirname, 'data', 'sekolah');
@@ -34,14 +36,25 @@ module.exports = function mount(apiCtx) {
   };
 
   const SAAS = { saas: true };            // tanda: rute control plane
-  const settingsForClient = () => {
-    const s = saas.settings();
+  const settingsForClient = values => {
+    const s = values === undefined
+      ? saas.settings()
+      : { ...saas.settingsDefaults(), ...values };
+    const telegramTokenSet = values === undefined
+      ? Boolean(saas.telegramCfg().token_set)
+      : Boolean(s.telegram_bot_token);
+    const aiKeySet = values === undefined
+      ? Boolean(saas.setting('edupoin_ai_api_key'))
+      : Boolean(s.edupoin_ai_api_key);
+    const aiFallbackKeySet = values === undefined
+      ? Boolean(saas.setting('edupoin_ai_fallback_api_key'))
+      : Boolean(s.edupoin_ai_fallback_api_key);
     s.telegram_bot_token = '';
-    s.telegram_bot_token_set = Boolean(saas.telegramCfg().token_set);
+    s.telegram_bot_token_set = telegramTokenSet;
     s.edupoin_ai_api_key = '';
-    s.edupoin_ai_api_key_set = Boolean(saas.setting('edupoin_ai_api_key'));
+    s.edupoin_ai_api_key_set = aiKeySet;
     s.edupoin_ai_fallback_api_key = '';
-    s.edupoin_ai_fallback_api_key_set = Boolean(saas.setting('edupoin_ai_fallback_api_key'));
+    s.edupoin_ai_fallback_api_key_set = aiFallbackKeySet;
     return s;
   };
   /* pembatas percobaan login portal Super Admin (per IP) */
@@ -62,6 +75,35 @@ module.exports = function mount(apiCtx) {
     return (c && c.user && c.user.nama) || 'Super Admin';
   };
   const tenantOf = req => (apiCtx.contextOf ? apiCtx.contextOf(req).tenant : null);
+  const recordPublicAudit = (oleh, aksi, modul, detail, ip) => postgresAuthStage
+    ? postgresControlPlane.recordAudit(oleh, aksi, modul, `${detail}${ip ? ` (IP ${ip})` : ''}`)
+    : saas.logAudit(oleh, aksi, modul, detail, ip);
+  const guardPostgresTenantAccount = async (req, res, feature, action) => {
+    const context = apiCtx.contextOf ? apiCtx.contextOf(req) : null;
+    if (!context || !context.user) {
+      fail(res, 401, 'Sesi sekolah berakhir. Silakan masuk kembali.');
+      return null;
+    }
+    if (context.scope !== 'tenant') {
+      fail(res, 400, 'Panel Super Admin tidak memakai endpoint akun sekolah.');
+      return null;
+    }
+    if (!context.tenant) {
+      fail(res, 404, 'Data sekolah tidak ditemukan.');
+      return null;
+    }
+    const settings = await postgresControlPlane.settings();
+    if (bool(settings.maintenance_aktif)) {
+      fail(res, 503, settings.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
+      return null;
+    }
+    const roles = dbm.userRoleList(context.user);
+    if (!await postgresControlPlane.tenantCan(context.tenant.id, roles, feature, action)) {
+      fail(res, 403, 'Anda tidak memiliki izin untuk membuka layanan akun sekolah.');
+      return null;
+    }
+    return context.user;
+  };
   const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
   const bool = v => v === true || v === 1 || v === '1' || v === 'on' || v === 'true';
   const money = v => lib.parseMoney(v);
@@ -144,7 +186,8 @@ module.exports = function mount(apiCtx) {
      ================================================================= */
   post('/api/daftar/otp', async (req, res) => {
     const b = await readBody(req);
-    const platform = saas.branding();
+    const platform = postgresAuthStage
+      ? await postgresControlPlane.branding() : saas.branding();
     if (!platform.pendaftaran_aktif) return fail(res, 403, 'Pendaftaran sekolah baru sedang ditutup. Hubungi layanan dukungan.');
     if (platform.maintenance) return fail(res, 503, platform.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
     if (!platform.daftar_otp_aktif) return fail(res, 403, 'Verifikasi OTP pendaftaran sedang dinonaktifkan oleh Super Admin.');
@@ -154,7 +197,8 @@ module.exports = function mount(apiCtx) {
 
     const phone = lib.normPhone(b.telp || b.whatsapp || b.no_wa || '');
     if (!phone) return fail(res, 400, 'Nomor WhatsApp tidak valid (contoh 0812xxxxxxx).');
-    const cfg = saas.waConfig();
+    const cfg = postgresAuthStage
+      ? await postgresControlPlane.waConfig() : saas.waConfig();
     if (!cfg.aktif || !cfg.url) {
       return fail(res, 503, 'Verifikasi OTP belum tersedia. Administrator perlu mengaktifkan WhatsApp Gateway pada Super Admin.');
     }
@@ -174,22 +218,35 @@ module.exports = function mount(apiCtx) {
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     const row = { hash: otpHash(phone, code), sentAt: now, expiresAt: now + 5 * 60 * 1000, attempts: 0, sent: false };
     daftarOtp.set(phone, row);
-    const sent = await saas.waSend(phone,
-      `Kode verifikasi pendaftaran edupoin Anda: ${code}. Kode berlaku 5 menit. Jangan bagikan kode ini kepada siapa pun.`,
-      { jenis: 'otp-pendaftaran', logMessage: 'OTP pendaftaran sekolah (kode disamarkan)', hideError: true });
+    const message = `Kode verifikasi pendaftaran edupoin Anda: ${code}. Kode berlaku 5 menit. Jangan bagikan kode ini kepada siapa pun.`;
+    const sendOptions = {
+      jenis: 'otp-pendaftaran', logMessage: 'OTP pendaftaran sekolah (kode disamarkan)', hideError: true
+    };
+    const sent = postgresAuthStage
+      ? await postgresControlPlane.waSend(phone, message, sendOptions)
+      : await saas.waSend(phone, message, sendOptions);
     if (!sent.ok) {
       if (daftarOtp.get(phone) === row) daftarOtp.delete(phone);
-      saas.logAudit('Sistem', 'OTP PENDAFTARAN GAGAL', 'pendaftaran', `Pengiriman OTP gagal ke ${maskPhone(phone)}`, ip);
+      await recordPublicAudit(
+        'Sistem', 'OTP PENDAFTARAN GAGAL', 'pendaftaran',
+        `Pengiriman OTP gagal ke ${maskPhone(phone)}`, ip
+      );
       return fail(res, 503, 'Kode OTP tidak dapat dikirim. Periksa koneksi WhatsApp Gateway atau coba lagi nanti.');
     }
     row.sent = true;
-    saas.logAudit('Sistem', 'OTP PENDAFTARAN DIKIRIM', 'pendaftaran', `OTP dikirim ke ${maskPhone(phone)}`, ip);
+    await recordPublicAudit(
+      'Sistem', 'OTP PENDAFTARAN DIKIRIM', 'pendaftaran',
+      `OTP dikirim ke ${maskPhone(phone)}`, ip
+    );
     json(res, 200, { ok: true, pesan: `Kode verifikasi dikirim ke WhatsApp ${maskPhone(phone)}. Kode berlaku 5 menit.`, expires_in: 300, retry_after: 60 });
   }, SAAS);
 
   post('/api/daftar', async (req, res) => {
     const b = await readBody(req);
-    const platform = saas.branding();
+    const platform = postgresAuthStage
+      ? await postgresControlPlane.branding() : saas.branding();
+    const platformSettings = postgresAuthStage
+      ? await postgresControlPlane.settings() : null;
     if (!platform.pendaftaran_aktif) return fail(res, 403, 'Pendaftaran sekolah baru sedang ditutup. Hubungi layanan dukungan.');
     if (platform.maintenance) return fail(res, 503, platform.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
 
@@ -201,7 +258,7 @@ module.exports = function mount(apiCtx) {
     const ip = ipOf(req);
     const honeypot = String(b.website || b.url_situs || b.hp_konfirmasi || '').trim();
     if (honeypot) {
-      saas.logAudit('Sistem', 'DAFTAR DITOLAK', 'anti-spam', `Honeypot terisi dari ${ip}`, ip);
+      await recordPublicAudit('Sistem', 'DAFTAR DITOLAK', 'anti-spam', `Honeypot terisi dari ${ip}`, ip);
       return fail(res, 400, 'Pendaftaran ditolak karena aktivitas otomatis terdeteksi.');
     }
     const minDetik = Math.max(0, Number(platform.daftar_min_detik) || 0);
@@ -220,19 +277,21 @@ module.exports = function mount(apiCtx) {
     const hits = (daftarHits.get(ip) || []).filter(t => nowT - t < 24 * 3600 * 1000);
     const perJam = hits.filter(t => nowT - t < 3600 * 1000).length;
     if (perJam >= platform.daftar_limit_jam || hits.length >= platform.daftar_limit_hari) {
-      saas.logAudit('Sistem', 'DAFTAR DIBATASI', 'anti-spam',
+      await recordPublicAudit('Sistem', 'DAFTAR DIBATASI', 'anti-spam',
         `Batas pendaftaran per IP terlampaui (${perJam}/jam, ${hits.length}/hari) dari ${ip}`, ip);
       return fail(res, 429, 'Terlalu banyak pendaftaran dari jaringan ini. Coba lagi nanti atau hubungi layanan dukungan.');
     }
-    if (platform.recaptcha_site && saas.setting('recaptcha_secret')) {
+    const recaptchaSecret = postgresAuthStage
+      ? platformSettings.recaptcha_secret : saas.setting('recaptcha_secret');
+    if (platform.recaptcha_site && recaptchaSecret) {
       const token = String(b.captcha_token || b['g-recaptcha-response'] || '').trim();
       if (!token) return fail(res, 400, 'Verifikasi keamanan (reCAPTCHA) belum diselesaikan.');
       try {
-        const body = new URLSearchParams({ secret: saas.setting('recaptcha_secret'), response: token, remoteip: ip });
+        const body = new URLSearchParams({ secret: recaptchaSecret, response: token, remoteip: ip });
         const rv = await fetch('https://www.google.com/recaptcha/api/siteverify', { method: 'POST', body });
         const out = await rv.json();
         if (!out || !out.success) {
-          saas.logAudit('Sistem', 'DAFTAR DITOLAK', 'anti-spam', `reCAPTCHA gagal dari ${ip}`, ip);
+          await recordPublicAudit('Sistem', 'DAFTAR DITOLAK', 'anti-spam', `reCAPTCHA gagal dari ${ip}`, ip);
           return fail(res, 400, 'Verifikasi keamanan (reCAPTCHA) gagal. Silakan coba lagi.');
         }
       } catch (e) {
@@ -265,8 +324,10 @@ module.exports = function mount(apiCtx) {
     const phone = lib.normPhone(telp);
     if (!phone) errs.push('Nomor WhatsApp tidak valid (contoh 0812xxxxxxx)');
     if (!errs.length) {
-      const kembar = saas.sdb.prepare('SELECT 1 FROM tenants WHERE lower(nama)=lower(?)').get(nama);
-      if (kembar) errs.push('Nama sekolah ini sudah terdaftar — hubungi admin bila merasa keliru');
+      const duplicate = postgresAuthStage
+        ? await postgresControlPlane.tenantNameExists(nama)
+        : saas.sdb.prepare('SELECT 1 FROM tenants WHERE lower(nama)=lower(?)').get(nama);
+      if (duplicate) errs.push('Nama sekolah ini sudah terdaftar — hubungi admin bila merasa keliru');
     }
     if (errs.length) return fail(res, 400, errs.join(' • '));
 
@@ -275,22 +336,82 @@ module.exports = function mount(apiCtx) {
       if (!otp.ok) return fail(res, 400, otp.error);
     }
 
-    const paketDefault = saas.sdb.prepare('SELECT * FROM saas_paket WHERE kode=?').get(saas.setting('paket_default', 'basic'))
-      || saas.sdb.prepare('SELECT * FROM saas_paket WHERE aktif=1 ORDER BY urutan LIMIT 1').get();
     const adminUser = email.split('@')[0].replace(/[^a-z0-9._-]/g, '').slice(0, 20) || 'admin';
     let hasil;
     try {
-      hasil = saas.createTenant({
-        nama, jenjang, alamat, kepala, kontak_nama: adminNama, telp: phone, email_admin: email,
-        admin_nama: adminNama, admin_username: adminUser, admin_password: password,
-        paket: paketDefault ? paketDefault.kode : 'basic',
-        /* pendaftaran mandiri selalu memakai masa uji coba platform (default 7 hari) */
-        trial_hari: trial ? (Number(platform.trial_hari) || 7) : 0,
-        oleh: adminNama + ' (pendaftaran mandiri)',
-        catatan: 'Pendaftaran mandiri melalui halaman login'
-      });
+      if (postgresAuthStage) {
+        const packages = await postgresControlPlane.paketList({ aktifOnly: true });
+        const defaultPackage = packages.find(item => item.kode === platformSettings.paket_default)
+          || packages[0];
+        hasil = await postgresControlPlane.createTenant({
+          nama, jenjang, alamat, kepala, kontak_nama: adminNama, telp: phone, email_admin: email,
+          admin_nama: adminNama, admin_username: adminUser, admin_password: password,
+          paket: defaultPackage ? defaultPackage.kode : 'basic',
+          trial_hari: trial ? (Number(platform.trial_hari) || 7) : 0,
+          catatan: 'Pendaftaran mandiri melalui halaman login'
+        }, `${adminNama} (pendaftaran mandiri)`);
+      } else {
+        const paketDefault = saas.sdb.prepare('SELECT * FROM saas_paket WHERE kode=?').get(saas.setting('paket_default', 'basic'))
+          || saas.sdb.prepare('SELECT * FROM saas_paket WHERE aktif=1 ORDER BY urutan LIMIT 1').get();
+        hasil = saas.createTenant({
+          nama, jenjang, alamat, kepala, kontak_nama: adminNama, telp: phone, email_admin: email,
+          admin_nama: adminNama, admin_username: adminUser, admin_password: password,
+          paket: paketDefault ? paketDefault.kode : 'basic',
+          /* pendaftaran mandiri selalu memakai masa uji coba platform (default 7 hari) */
+          trial_hari: trial ? (Number(platform.trial_hari) || 7) : 0,
+          oleh: adminNama + ' (pendaftaran mandiri)',
+          catatan: 'Pendaftaran mandiri melalui halaman login'
+        });
+      }
     } catch (e) {
       return fail(res, 400, e.message);
+    }
+    if (postgresAuthStage) {
+      try {
+        const details = await postgresControlPlane.tenantSignupDetails(hasil.tenant.id, adminUser);
+        await createPostgresTenantSession(res, details.admin, req, details.tenant);
+        await postgresControlPlane.recordAudit(
+          adminNama, 'DAFTAR MANDIRI', 'sekolah',
+          `${nama} (${hasil.tenant.kode}) mendaftar${trial ? ' — uji coba' : ''} (IP ${ip})`
+        );
+        await postgresControlPlane.waSend(
+          phone,
+          `Pendaftaran ${nama} berhasil. Kode sekolah: ${hasil.tenant.kode}. ` +
+            `Masa aktif: ${hasil.tenant.aktif_sampai || 'Lifetime'}. Simpan kode ini untuk masuk kembali.`,
+          { tenantId: hasil.tenant.id, jenis: 'pendaftaran' }
+        );
+        const tenantInfo = hasil.tenant;
+        const features = tenantInfo.fitur;
+        const allFeatures = !features || (Array.isArray(features) && features.includes('*'));
+        const availableMenus = dbm.FEATURES
+          .filter(item => !item.hidden && (allFeatures || features.includes(item.key)))
+          .map(item => item.label);
+        const jenjangLabels = dbm.JENJANG_LABEL || {};
+        return json(res, 200, {
+          ok: true, kode: tenantInfo.kode, nama: tenantInfo.nama,
+          admin_username: adminUser, admin_nama: adminNama, trial: !!trial,
+          aktif_sampai: tenantInfo.aktif_sampai, auto_login: true,
+          status_label: tenantInfo.status_label, paket: tenantInfo.paket, paket_nama: tenantInfo.paket_nama,
+          sekolah: {
+            nama: tenantInfo.nama, jenjang: tenantInfo.jenjang,
+            jenjang_label: jenjangLabels[tenantInfo.jenjang] || tenantInfo.jenjang,
+            alamat: tenantInfo.alamat, kepala: tenantInfo.kepala,
+            telp: tenantInfo.telp, email: tenantInfo.email_admin,
+            terdaftar: tenantInfo.created_at
+          },
+          portal: { slug: tenantInfo.portal_slug, path: tenantInfo.portal_path },
+          tahun_ajaran: details.tahun_ajaran,
+          ringkasan: {
+            kelas: details.kelas, jumlah_kelas: details.kelas.length,
+            jumlah_kategori: details.jumlah_kategori, jumlah_siswa: details.jumlah_siswa,
+            jumlah_menu: availableMenus.length, menu: availableMenus
+          },
+          pesan: `Selamat! Sekolah ${nama} berhasil terdaftar dengan kode ${tenantInfo.kode}.`
+        });
+      } catch (error) {
+        console.error('[postgres-self-registration]', error);
+        return fail(res, 500, 'Sekolah sudah dibuat, tetapi sesi/konfirmasi pendaftaran gagal. Silakan masuk menggunakan kode sekolah dan akun admin.');
+      }
     }
     /* terapkan menu default platform + nonaktifkan akun contoh bawaan (keamanan) */
     saas.applyMenuDefault(hasil.tenant.id);
@@ -364,10 +485,26 @@ module.exports = function mount(apiCtx) {
      BAGIAN B — PANEL SEKOLAH: INFO & LAYANAN, PERPANJANGAN, DOMAIN,
                      TIKET, PANDUAN, LEGAL
      ================================================================= */
-  get('/api/langganan', (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+  get('/api/langganan', async (req, res) => {
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     if (!t) return fail(res, 404, 'Data sekolah tidak ditemukan.');
+    if (postgresAuthStage) {
+      try {
+        const overview = await postgresControlPlane.subscriptionOverview(t.id, appBaseUrl(req));
+        if (!overview) return fail(res, 404, 'Data sekolah tidak ditemukan.');
+        return json(res, 200, {
+          ok: true, ...overview,
+          sekolah: { kode: t.kode, nama: t.nama, jenjang: t.jenjang },
+          promo_aktif: overview.promo.filter(promo => Number(promo.persen) > 0)
+        });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     const r = saas.ringkasanTenant(t.id);
     json(res, 200, {
       ok: true, ...r,
@@ -381,10 +518,27 @@ module.exports = function mount(apiCtx) {
 
   /* ---------- status pembayaran gateway (polling dari halaman perpanjangan) ---------- */
   get('/api/langganan/gateway/status', async (req, res, q) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const order = String((q && q.order) || '').trim();
     if (!order) return fail(res, 400, 'Nomor order wajib diisi.');
+    if (postgresAuthStage) {
+      try {
+        const row = await postgresControlPlane.gatewayRow(order);
+        if (!row || Number(row.tenant_id) !== Number(t.id)) return fail(res, 404, 'Transaksi tidak ditemukan.');
+        const result = await postgresControlPlane.gatewaySync(order);
+        return json(res, 200, {
+          ok: true, status: result.status, paid: !!result.paid,
+          gateway_status: result.gateway_status || '', error: result.error || '',
+          pembayaran: result.pembayaran
+        });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     const row = saas.gatewayRow(order);
     if (!row || Number(row.tenant_id) !== Number(t.id)) return fail(res, 404, 'Transaksi tidak ditemukan.');
     try {
@@ -399,9 +553,23 @@ module.exports = function mount(apiCtx) {
 
   /* ---------- SIMULASI pelunasan (hanya untuk provider sandbox) ---------- */
   post('/api/langganan/gateway/simulasi', async (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const result = await postgresControlPlane.simulateGatewayPayment(t.id, String(b.order || ''));
+        return json(res, 200, {
+          ok: true, paid: true, pembayaran: result.pembayaran,
+          pesan: 'Pembayaran simulasi berhasil diverifikasi & masa aktif diperpanjang.'
+        });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     const cfg = saas.gatewayCfg();
     if (cfg.provider !== 'sandbox') return fail(res, 400, 'Simulasi hanya tersedia pada provider "sandbox".');
     const row = saas.gatewayRow(String(b.order || ''));
@@ -414,6 +582,21 @@ module.exports = function mount(apiCtx) {
 
   /* ---------- CALLBACK payment gateway (publik, diverifikasi signature) ---------- */
   post('/api/pay/callback', async (req, res) => {
+    if (postgresAuthStage) {
+      try {
+        const raw = await rawBodyOf(req);
+        let body;
+        try { body = JSON.parse(raw || '{}'); } catch (error) {
+          return fail(res, 400, 'Body callback payment gateway bukan JSON yang valid.');
+        }
+        const result = await postgresControlPlane.gatewayCallback({
+          body, headers: req.headers || {}, raw
+        });
+        return json(res, result.code, result.out);
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     const b = await readBody(req);
     const cfg = saas.gatewayCfg();
     if (!saas.payment.verifyCallback(cfg, b, req.headers || {})) {
@@ -448,7 +631,9 @@ module.exports = function mount(apiCtx) {
       const raw = await rawBodyOf(req);
       let body = {};
       try { body = JSON.parse(raw || '{}'); } catch (e) { body = {}; }
-      const hasil = saas.kaseraHandleWebhook({ raw, body, headers: req.headers || {} });
+      const hasil = postgresAuthStage
+        ? await postgresControlPlane.kaseraHandleWebhook({ raw, body, headers: req.headers || {} })
+        : saas.kaseraHandleWebhook({ raw, body, headers: req.headers || {} });
       return balas(hasil.code, hasil.out);
     } catch (e) {
       console.error('[kasera] gagal memproses webhook:', e);
@@ -457,9 +642,34 @@ module.exports = function mount(apiCtx) {
   }, SAAS);
 
   post('/api/langganan/bayar', async (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        if (String(b.metode || '') === 'gateway') {
+          const pembayaran = await postgresControlPlane.createGatewayPayment(t.id, {
+            ...b, bulan: mapBulan(b.bulan)
+          }, { olehNama: user.nama, baseUrl: appBaseUrl(req) });
+          return json(res, 200, {
+            ok: true, mode: 'gateway', pembayaran,
+            pesan: 'QRIS dinamis berhasil dibuat. Pindai lalu pembayaran terverifikasi otomatis.'
+          });
+        }
+        const pembayaran = await postgresControlPlane.submitManualPayment(t.id, {
+          ...b, bulan: mapBulan(b.bulan)
+        }, user.nama);
+        return json(res, 200, {
+          ok: true, pembayaran,
+          pesan: `Pengajuan pembayaran Rp ${Number(pembayaran.total).toLocaleString('id-ID')} terkirim. Menunggu verifikasi Super Admin.`
+        });
+      } catch (error) {
+        return fail(res, String(b.metode || '') === 'gateway' ? 503 : 400, error.message);
+      }
+    }
     if (Number(t.lifetime) === 1) return fail(res, 400, 'Sekolah Anda sudah berstatus Lifetime — tidak perlu perpanjangan.');
     const paket = String(b.paket || t.paket || '');
     const bulan = mapBulan(b.bulan);
@@ -490,10 +700,14 @@ module.exports = function mount(apiCtx) {
   });
 
   /* domain custom diatur sendiri oleh sekolah (menu Pengaturan) */
-  get('/api/domain', (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+  get('/api/domain', async (req, res) => {
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
-    const platform = saas.branding();
+    const platform = postgresAuthStage
+      ? await postgresControlPlane.branding() : saas.branding();
     json(res, 200, {
       ok: true,
       domain: t.custom_domain || '', status: t.domain_status || '', cek_at: t.domain_cek_at || '',
@@ -509,28 +723,57 @@ module.exports = function mount(apiCtx) {
     });
   });
   post('/api/domain', async (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const updated = await postgresControlPlane.setTenantDomain(t.id, b.domain, user.nama);
+        return json(res, 200, {
+          ok: true, domain: updated.custom_domain || '',
+          pesan: 'Domain custom diperbarui. Jalankan "Cek Domain" untuk memastikan sudah mengarah ke platform.'
+        });
+      }
       const t2 = saas.setTenantDomain(t.id, b.domain, user.nama);
       json(res, 200, { ok: true, domain: t2.custom_domain || '', pesan: 'Domain custom diperbarui. Jalankan "Cek Domain" untuk memastikan sudah mengarah ke platform.' });
     } catch (e) { fail(res, 400, e.message); }
   });
   post('/api/domain/cek', async (req, res) => {
-    const user = guardTenant(req, res, 'langganan', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'langganan', 'view')
+      : guardTenant(req, res, 'langganan', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     if (!t.custom_domain) return fail(res, 400, 'Atur domain custom terlebih dahulu.');
     try {
-      const hasil = await saas.checkDomain(t.id, req.headers.host);
-      json(res, 200, { ok: true, ...hasil });
+      const hasil = postgresAuthStage
+        ? await postgresControlPlane.checkTenantDomain(t.id, req.headers.host)
+        : await saas.checkDomain(t.id, req.headers.host);
+      return json(res, 200, { ok: true, ...hasil });
     } catch (e) { fail(res, 400, e.message); }
   });
 
   /* ---------- Pusat Bantuan / Tiket (dua arah) ---------- */
-  get('/api/tiket', (req, res, q) => {
-    const user = guardTenant(req, res, 'tiket', 'view'); if (!user) return;
+  get('/api/tiket', async (req, res, q) => {
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'tiket', 'view')
+      : guardTenant(req, res, 'tiket', 'view');
+    if (!user) return;
     const t = tenantOf(req);
+    if (postgresAuthStage) {
+      const tickets = await postgresControlPlane.tiketList({ tenant_id: t.id });
+      const rows = await Promise.all(tickets.map(ticket =>
+        postgresControlPlane.tiketDetail(ticket.id)
+      ));
+      return json(res, 200, {
+        ok: true, rows, status_list: saas.TIKET_STATUS, kategori: saas.TIKET_KATEGORI,
+        petunjuk: (await postgresControlPlane.panduanList('sekolah'))
+          .filter(item => Number(item.aktif) === 1)
+      });
+    }
     const rows = saas.tiketList({ tenant_id: t.id }).map(k => ({
       ...k, pesan: saas.sdb.prepare('SELECT * FROM saas_tiket_pesan WHERE tiket_id=? ORDER BY id').all(k.id)
     }));
@@ -540,10 +783,23 @@ module.exports = function mount(apiCtx) {
     });
   });
   post('/api/tiket', async (req, res) => {
-    const user = guardTenant(req, res, 'tiket', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'tiket', 'view')
+      : guardTenant(req, res, 'tiket', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const ticket = await postgresControlPlane.tiketBuat({
+          tenant_id: t.id, judul: b.judul, kategori: b.kategori,
+          prioritas: b.prioritas, pesan: b.pesan, oleh: `${user.nama} (${t.nama})`
+        });
+        return json(res, 200, {
+          ok: true, tiket: ticket,
+          pesan: `Tiket #${ticket.id} terkirim. Tim dukungan akan membalas maksimal 1×24 jam kerja.`
+        });
+      }
       const k = saas.tiketBuat({
         tenant_id: t.id, judul: b.judul, kategori: b.kategori, prioritas: b.prioritas,
         pesan: b.pesan, oleh: `${user.nama} (${t.nama})`
@@ -552,9 +808,24 @@ module.exports = function mount(apiCtx) {
     } catch (e) { fail(res, 400, e.message); }
   });
   post('/api/tiket/balas', async (req, res) => {
-    const user = guardTenant(req, res, 'tiket', 'view'); if (!user) return;
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'tiket', 'view')
+      : guardTenant(req, res, 'tiket', 'view');
+    if (!user) return;
     const t = tenantOf(req);
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const ticket = await postgresControlPlane.tiketBalas(b.id, {
+          dari: 'tenant', oleh: `${user.nama} (${t.nama})`,
+          pesan: b.pesan, tenant_id: t.id
+        });
+        return json(res, 200, { ok: true, tiket: ticket, pesan: 'Balasan terkirim ke tim dukungan.' });
+      } catch (error) {
+        const status = error.message === 'Tiket tidak ditemukan.' ? 404 : 400;
+        return fail(res, status, error.message);
+      }
+    }
     const k = saas.sdb.prepare('SELECT * FROM saas_tiket WHERE id=?').get(Number(b.id));
     if (!k || Number(k.tenant_id) !== Number(t.id)) return fail(res, 404, 'Tiket tidak ditemukan.');
     try {
@@ -564,14 +835,35 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- Petunjuk & Legal ---------- */
-  get('/api/panduan', (req, res) => {
-    const user = guardTenant(req, res, 'panduan', 'view'); if (!user) return;
+  get('/api/panduan', async (req, res) => {
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'panduan', 'view')
+      : guardTenant(req, res, 'panduan', 'view');
+    if (!user) return;
+    if (postgresAuthStage) {
+      const [schoolGuides, superGuides] = await Promise.all([
+        postgresControlPlane.panduanList('sekolah'),
+        postgresControlPlane.panduanList('super')
+      ]);
+      const rows = schoolGuides.filter(item => Number(item.aktif) === 1)
+        .map(item => ({ ...item, embed: item.tipe === 'youtube' ? saas.youtubeId(item.url) : '' }));
+      return json(res, 200, {
+        ok: true, rows,
+        super_rows: superGuides.filter(item => Number(item.aktif) === 1)
+      });
+    }
     const rows = saas.panduanList('sekolah').filter(p => Number(p.aktif) === 1)
       .map(p => ({ ...p, embed: p.tipe === 'youtube' ? saas.youtubeId(p.url) : '' }));
     json(res, 200, { ok: true, rows, super_rows: saas.panduanList('super').filter(p => Number(p.aktif) === 1) });
   });
-  get('/api/legal', (req, res) => {
-    const user = guardTenant(req, res, 'legal', 'view'); if (!user) return;
+  get('/api/legal', async (req, res) => {
+    const user = postgresAuthStage
+      ? await guardPostgresTenantAccount(req, res, 'legal', 'view')
+      : guardTenant(req, res, 'legal', 'view');
+    if (!user) return;
+    if (postgresAuthStage) {
+      return json(res, 200, { ok: true, ...(await postgresControlPlane.legal()) });
+    }
     json(res, 200, {
       ok: true,
       tos_judul: saas.setting('tos_judul'), tos_isi: saas.setting('tos_isi'),
@@ -584,8 +876,11 @@ module.exports = function mount(apiCtx) {
      BAGIAN C — PANEL SUPER ADMIN
      ================================================================= */
   /* ---------- dashboard ---------- */
-  get('/api/super/dashboard', (req, res) => {
+  get('/api/super/dashboard', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return json(res, 200, { ok: true, ...(await postgresControlPlane.dashboard()) });
+    }
     const stats = saas.tenantStats();
     const tenants = saas.tenants();
     const totalSiswa = tenants.reduce((a, t) => a + saas.tenantSiswaCount(t), 0);
@@ -602,8 +897,20 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- daftar sekolah ---------- */
-  get('/api/super/sekolah', (req, res, q) => {
+  get('/api/super/sekolah', async (req, res, q) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const [rows, stats, packages] = await Promise.all([
+        postgresControlPlane.tenantList({ q: q.q, status: q.status, paket: q.paket }),
+        postgresControlPlane.tenantStats(),
+        postgresControlPlane.paketList()
+      ]);
+      return json(res, 200, {
+        ok: true, rows, stats, paket: packages,
+        jenjang: dbm.JENJANG.map(j => ({ key: j, label: dbm.JENJANG_LABEL[j] || j })),
+        fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup }))
+      });
+    }
     const rows = saas.tenants({ q: q.q, status: q.status, paket: q.paket });
     json(res, 200, {
       ok: true, rows, stats: saas.tenantStats(), paket: saas.paketList(),
@@ -611,8 +918,14 @@ module.exports = function mount(apiCtx) {
       fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup }))
     });
   });
-  get('/api/super/sekolah/:id', (req, res, q, params) => {
+  get('/api/super/sekolah/:id', async (req, res, q, params) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const detail = await postgresControlPlane.tenantDetail(params.id,
+        dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup })));
+      if (!detail) return fail(res, 404, 'Sekolah tidak ditemukan.');
+      return json(res, 200, { ok: true, ...detail });
+    }
     const t = saas.tenantById(params.id);
     if (!t) return fail(res, 404, 'Sekolah tidak ditemukan.');
     const detail = saas.decorateTenant(t);
@@ -652,9 +965,28 @@ module.exports = function mount(apiCtx) {
     const b = await readBody(req);
     try {
       if (b.id) {
+        if (postgresAuthStage) {
+          const tenant = await postgresControlPlane.updateTenant(b.id, b, adminName(req));
+          return json(res, 200, { ok: true, tenant, pesan: 'Data sekolah diperbarui.' });
+        }
         const t = saas.updateTenant(b.id, b, adminName(req));
         if (b.menu_default) saas.applyMenuDefault(t.id);
         return json(res, 200, { ok: true, tenant: t, pesan: 'Data sekolah diperbarui.' });
+      }
+      if (postgresAuthStage) {
+        const result = await postgresControlPlane.createTenant({
+          nama: b.nama, jenjang: b.jenjang, alamat: b.alamat, kepala: b.kepala,
+          kontak_nama: b.kontak_nama, telp: b.telp, email_admin: b.email_admin,
+          admin_nama: b.admin_nama || b.kontak_nama, admin_username: b.admin_username,
+          admin_password: b.admin_password, paket: b.paket, trial_hari: b.trial_hari,
+          lifetime: bool(b.lifetime), aktif_sampai: b.aktif_sampai, catatan: b.catatan,
+          kode: b.kode, portal_slug: b.portal_slug
+        }, adminName(req));
+        return json(res, 200, {
+          ok: true, tenant: result.tenant,
+          kredensial: { username: result.admin_username, password: result.admin_password },
+          pesan: `Sekolah ${result.tenant.nama} dibuat dengan kode ${result.tenant.kode}.`
+        });
       }
       const hasil = saas.createTenant({
         nama: b.nama, jenjang: b.jenjang, alamat: b.alamat, kepala: b.kepala,
@@ -676,6 +1008,13 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const t = await postgresControlPlane.setTenantStatus(b.id, b.status, adminName(req));
+        return json(res, 200, {
+          ok: true, tenant: t,
+          pesan: b.status === 'ditangguhkan' ? 'Sekolah ditangguhkan.' : 'Sekolah diaktifkan.'
+        });
+      }
       const t = saas.setTenantStatus(b.id, b.status, adminName(req));
       if (b.status === 'ditangguhkan') saas.sessionHapusTenant(b.id);
       json(res, 200, { ok: true, tenant: t, pesan: b.status === 'ditangguhkan' ? 'Sekolah ditangguhkan.' : 'Sekolah diaktifkan.' });
@@ -685,6 +1024,13 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const t = await postgresControlPlane.updateTenant(b.id, { lifetime: bool(b.lifetime) }, adminName(req));
+        return json(res, 200, {
+          ok: true, tenant: t,
+          pesan: t.lifetime ? 'Akses Lifetime diaktifkan (tanpa masa aktif).' : 'Status Lifetime dimatikan — atur paket & masa aktif.'
+        });
+      }
       const t = saas.updateTenant(b.id, { lifetime: bool(b.lifetime) }, adminName(req));
       json(res, 200, { ok: true, tenant: t, pesan: t.lifetime ? 'Akses Lifetime diaktifkan (tanpa masa aktif).' : 'Status Lifetime dimatikan — atur paket & masa aktif.' });
     } catch (e) { fail(res, 400, e.message); }
@@ -694,6 +1040,13 @@ module.exports = function mount(apiCtx) {
     const b = await readBody(req);
     try {
       const list = Array.isArray(b.fitur) ? b.fitur.map(String) : [];
+      if (postgresAuthStage) {
+        const t = await postgresControlPlane.updateTenant(b.id, { fitur_override: list.length ? list : '' }, adminName(req));
+        return json(res, 200, {
+          ok: true, tenant: t,
+          pesan: list.length ? 'Kontrol fitur khusus disimpan.' : 'Kontrol fitur kembali mengikuti paket.'
+        });
+      }
       const t = saas.updateTenant(b.id, { fitur_override: list.length ? list : '' }, adminName(req));
       json(res, 200, { ok: true, tenant: t, pesan: list.length ? 'Kontrol fitur khusus disimpan.' : 'Kontrol fitur kembali mengikuti paket.' });
     } catch (e) { fail(res, 400, e.message); }
@@ -702,6 +1055,12 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const hasil = await postgresControlPlane.setTenantPassword(
+          b.id, b.password, adminName(req), lib.hashPassword
+        );
+        return json(res, 200, { ok: true, ...hasil, pesan: `Kata sandi admin ${hasil.username} direset.` });
+      }
       const hasil = saas.setTenantPassword(b.id, b.password, adminName(req));
       json(res, 200, { ok: true, ...hasil, pesan: `Kata sandi admin ${hasil.username} direset.` });
     } catch (e) { fail(res, 400, e.message); }
@@ -728,6 +1087,14 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const tenant = await postgresControlPlane.extendTenant(
+          b.id, b.bulan, adminName(req), b.catatan
+        );
+        return json(res, 200, {
+          ok: true, tenant, pesan: `Masa aktif diperpanjang sampai ${tenant.aktif_sampai}.`
+        });
+      }
       const t = saas.perpanjang(b.id, b.bulan, adminName(req), b.catatan);
       json(res, 200, { ok: true, tenant: t, pesan: `Masa aktif diperpanjang sampai ${t.aktif_sampai}.` });
     } catch (e) { fail(res, 400, e.message); }
@@ -736,6 +1103,10 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const tenant = await postgresControlPlane.setTenantDomain(b.id, b.domain, adminName(req));
+        return json(res, 200, { ok: true, tenant, pesan: 'Domain custom disimpan.' });
+      }
       const t = saas.setTenantDomain(b.id, b.domain, adminName(req));
       json(res, 200, { ok: true, tenant: t, pesan: 'Domain custom disimpan.' });
     } catch (e) { fail(res, 400, e.message); }
@@ -744,14 +1115,21 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
-      const hasil = await saas.checkDomain(b.id, req.headers.host);
-      json(res, 200, { ok: true, ...hasil });
+      const hasil = postgresAuthStage
+        ? await postgresControlPlane.checkTenantDomain(b.id, req.headers.host)
+        : await saas.checkDomain(b.id, req.headers.host);
+      return json(res, 200, { ok: true, ...hasil });
     } catch (e) { fail(res, 400, e.message); }
   });
   post('/api/super/sekolah/hapus', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        await postgresControlPlane.setTenantStatus(b.id, 'nonaktif', adminName(req));
+        await postgresControlPlane.revokeTenantSessions(b.id);
+        return json(res, 200, { ok: true, pesan: 'Sekolah dinonaktifkan (data tetap tersimpan).' });
+      }
       saas.deleteTenant(b.id, adminName(req));
       saas.sessionHapusTenant(b.id);
       json(res, 200, { ok: true, pesan: 'Sekolah dinonaktifkan (data tetap tersimpan).' });
@@ -765,6 +1143,15 @@ module.exports = function mount(apiCtx) {
       return fail(res, 400, 'Ketik kata HAPUS untuk mengonfirmasi penghapusan permanen.');
     }
     try {
+      if (postgresAuthStage) {
+        const result = await postgresControlPlane.deleteTenantPermanent(
+          b.id, b.konfirmasi, adminName(req)
+        );
+        return json(res, 200, {
+          ok: true, ...result,
+          pesan: `Sekolah ${result.nama} (${result.kode}) dihapus permanen dari PostgreSQL.`
+        });
+      }
       const r = saas.hapusPermanen(b.id, adminName(req));
       json(res, 200, { ok: true, ...r, pesan: `Sekolah ${r.nama} (${r.kode}) dihapus permanen. Berkas database ${r.berkas}.` });
     } catch (e) { fail(res, 400, e.message); }
@@ -782,8 +1169,40 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- pembayaran & tagihan ---------- */
-  get('/api/super/pembayaran', (req, res, q) => {
+  get('/api/super/pembayaran', async (req, res, q) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      try {
+        const [rows, tagihan, tenantRows, settings] = await Promise.all([
+          postgresControlPlane.pembayaranList({ status: q.status || 'semua' }),
+          postgresControlPlane.tagihanList({ status: 'menunggu' }),
+          postgresControlPlane.tenantList({}),
+          postgresControlPlane.settings()
+        ]);
+        let cronHasil = {};
+        try { cronHasil = JSON.parse(settings.cron_hasil || '{}'); } catch (error) { cronHasil = {}; }
+        return json(res, 200, {
+          ok: true, rows,
+          ringkas: {
+            menunggu: rows.filter(row => row.status === 'menunggu').length,
+            disetujui: rows.filter(row => row.status === 'disetujui').length,
+            ditolak: rows.filter(row => row.status === 'ditolak').length,
+            total: rows.length,
+            nominal_lunas: rows.filter(row => row.status === 'disetujui')
+              .reduce((sum, row) => sum + num(row.total), 0)
+          },
+          tagihan,
+          tenants: tenantRows.map(tenant => ({
+            id: tenant.id, kode: tenant.kode, nama: tenant.nama,
+            paket: tenant.paket, aktif_sampai: tenant.aktif_sampai
+          })),
+          cron: { terakhir: settings.cron_terakhir || '', hasil: cronHasil },
+          qris: { img: settings.qris_img || '', nama: settings.rek_nama || '', nomor: settings.rek_nomor || '' }
+        });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     const rows = saas.pembayaranList({ status: q.status || 'semua' });
     json(res, 200, {
       ok: true, rows,
@@ -804,12 +1223,32 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const pembayaran = await postgresControlPlane.verifikasiPembayaran(
+          b.id, b.aksi === 'tolak' ? 'tolak' : 'setuju', adminName(req), b.catatan
+        );
+        return json(res, 200, {
+          ok: true, pembayaran, notifikasi_wa: false,
+          pesan: b.aksi === 'tolak'
+            ? 'Pembayaran ditolak. Notifikasi WhatsApp belum dialihkan ke PostgreSQL.'
+            : 'Pembayaran disetujui & masa aktif diperpanjang. Notifikasi WhatsApp belum dialihkan ke PostgreSQL.'
+        });
+      }
       const py = saas.verifikasiPembayaran(b.id, b.aksi === 'tolak' ? 'tolak' : 'setuju', adminName(req), b.catatan);
       json(res, 200, { ok: true, pembayaran: py, pesan: b.aksi === 'tolak' ? 'Pembayaran ditolak.' : 'Pembayaran disetujui & masa aktif diperpanjang.' });
     } catch (e) { fail(res, 400, e.message); }
   });
   post('/api/super/cron', (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return postgresControlPlane.runBillingCheck({ oleh: adminName(req) })
+        .then(hasil => json(res, 200, {
+          ok: true, hasil,
+          pesan: `Pemeriksaan selesai: ${hasil.dibuat} tagihan baru, ${hasil.notif} notifikasi terkirim, ` +
+            `${hasil.notifikasi_wa_belum_dikirim} notifikasi belum terkirim, ${hasil.ditangguhkan} sekolah ditangguhkan.`
+        }))
+        .catch(error => fail(res, 500, error.message));
+    }
     const hasil = saas.runBillingCheck({ oleh: adminName(req) });
     json(res, 200, {
       ok: true, hasil,
@@ -819,6 +1258,22 @@ module.exports = function mount(apiCtx) {
   post('/api/super/tagihan/buat', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const detail = await postgresControlPlane.tenantDetail(b.id, []);
+        if (!detail) return fail(res, 404, 'Sekolah tidak ditemukan.');
+        const tenant = detail.tenant;
+        const tagihan = await postgresControlPlane.ensureTagihan(tenant, {
+          periode: b.periode, bulan: mapBulan(b.bulan), jatuh_tempo: b.jatuh_tempo
+        });
+        if (!tagihan) return fail(res, 400, 'Sekolah Lifetime tidak memerlukan tagihan.');
+        await postgresControlPlane.recordAudit(adminName(req), 'BUAT TAGIHAN', 'penagihan',
+          `${tenant.nama} periode ${tagihan.periode}`);
+        return json(res, 200, { ok: true, tagihan, pesan: `Tagihan periode ${tagihan.periode} siap.` });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     const t = saas.tenantById(b.id);
     if (!t) return fail(res, 404, 'Sekolah tidak ditemukan.');
     const tag = saas.ensureTagihan(t, { periode: b.periode, bulan: mapBulan(b.bulan), jatuh_tempo: b.jatuh_tempo });
@@ -828,14 +1283,24 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- paket langganan ---------- */
-  get('/api/super/paket', (req, res) => {
+  get('/api/super/paket', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return json(res, 200, {
+        ok: true, rows: await postgresControlPlane.paketList(),
+        fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup }))
+      });
+    }
     json(res, 200, { ok: true, rows: saas.paketList(), fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup })) });
   });
   post('/api/super/paket', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const paket = await postgresControlPlane.savePaket(b, adminName(req));
+        return json(res, 200, { ok: true, paket, pesan: `Paket ${paket.nama} disimpan.` });
+      }
       const p = saas.savePaket(b);
       saas.logAudit(adminName(req), p.created ? 'TAMBAH PAKET' : 'UBAH PAKET', 'paket', `${p.nama} (${p.kode})`);
       json(res, 200, { ok: true, paket: p, pesan: `Paket ${p.nama} disimpan.` });
@@ -845,6 +1310,10 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        await postgresControlPlane.deletePaket(b.kode, adminName(req));
+        return json(res, 200, { ok: true, pesan: 'Paket dihapus.' });
+      }
       saas.deletePaket(b.kode);
       saas.logAudit(adminName(req), 'HAPUS PAKET', 'paket', b.kode);
       json(res, 200, { ok: true, pesan: 'Paket dihapus.' });
@@ -853,6 +1322,16 @@ module.exports = function mount(apiCtx) {
   post('/api/super/paket/toggle', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const paket = await postgresControlPlane.togglePaket(b.kode, adminName(req));
+        if (!paket) return fail(res, 404, 'Paket tidak ditemukan.');
+        return json(res, 200, {
+          ok: true, paket,
+          pesan: `Paket ${paket.nama} ${Number(paket.aktif) ? 'diaktifkan' : 'dinonaktifkan'}.`
+        });
+      } catch (e) { return fail(res, 400, e.message); }
+    }
     const p = saas.paketByKode(b.kode);
     if (!p) return fail(res, 404, 'Paket tidak ditemukan.');
     const next = saas.savePaket({ ...p, aktif: !p.aktif, fitur: p.fitur });
@@ -860,8 +1339,19 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- menu default ---------- */
-  get('/api/super/menu-default', (req, res) => {
+  get('/api/super/menu-default', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      try {
+        return json(res, 200, {
+          ok: true, rows: await postgresControlPlane.menuDefault(),
+          fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup })),
+          nav_bawaan: dbm.DEFAULT_NAV
+        });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     json(res, 200, {
       ok: true, rows: saas.menuDefault(),
       fitur_all: dbm.FEATURES.map(f => ({ key: f.key, label: f.label, grup: f.grup })),
@@ -871,6 +1361,20 @@ module.exports = function mount(apiCtx) {
   post('/api/super/menu-default', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const result = await postgresControlPlane.saveMenuDefault(b.rows, {
+          terapkan: bool(b.terapkan), oleh: adminName(req)
+        });
+        return json(res, 200, {
+          ok: true, rows: result.rows,
+          pesan: `Menu default disimpan${result.terpasang
+            ? ` & diterapkan ke ${result.terpasang} sekolah` : ''}.`
+        });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     const list = saas.saveMenuDefault(b.rows);
     saas.logAudit(adminName(req), 'UBAH MENU DEFAULT', 'menu', `${list.length} menu`);
     let terpasang = 0;
@@ -881,8 +1385,20 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- branding sistem ---------- */
-  get('/api/super/branding', (req, res) => {
+  get('/api/super/branding', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      try {
+        const [settings, paket, platform] = await Promise.all([
+          postgresControlPlane.settings(),
+          postgresControlPlane.paketList({ aktifOnly: true }),
+          postgresControlPlane.branding()
+        ]);
+        return json(res, 200, { ok: true, s: settingsForClient(settings), paket, platform });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     json(res, 200, { ok: true, s: settingsForClient(), paket: saas.paketList({ aktifOnly: true }), platform: saas.branding() });
   });
   post('/api/super/branding', async (req, res) => {
@@ -906,6 +1422,50 @@ module.exports = function mount(apiCtx) {
     }
     if (b.recaptcha_site !== undefined && String(b.recaptcha_site).trim() && !/^[A-Za-z0-9_-]{10,120}$/.test(String(b.recaptcha_site).trim())) {
       return fail(res, 400, 'Site key reCAPTCHA tidak valid.');
+    }
+
+    if (postgresAuthStage) {
+      const changes = {};
+      const keys = ['app_nama', 'app_subtitle', 'logo', 'favicon', 'trial_hari', 'paket_default',
+        'domain_info', 'subdomain_info', 'server_info',
+        'login_judul', 'login_subjudul', 'login_deskripsi', 'login_footer', 'login_copyright',
+        'login_logo', 'recaptcha_site', 'recaptcha_secret'];
+      for (const key of keys) {
+        if (b[key] !== undefined) changes[key] = b[key];
+      }
+      if (b.pendaftaran_aktif !== undefined) {
+        changes.pendaftaran_aktif = bool(b.pendaftaran_aktif) ? '1' : '0';
+      }
+      if (b.trial_hari !== undefined) {
+        changes.trial_hari = String(Math.max(0, Math.min(365, num(b.trial_hari, 7))));
+      }
+      if (b.daftar_min_detik !== undefined) {
+        changes.daftar_min_detik = String(Math.round(num(b.daftar_min_detik, 4)));
+      }
+      if (b.daftar_limit_jam !== undefined) {
+        changes.daftar_limit_jam = String(Math.round(num(b.daftar_limit_jam, 5)));
+      }
+      if (b.daftar_limit_hari !== undefined) {
+        changes.daftar_limit_hari = String(Math.round(num(b.daftar_limit_hari, 20)));
+      }
+      if (b.daftar_otp_aktif !== undefined) {
+        changes.daftar_otp_aktif = bool(b.daftar_otp_aktif) ? '1' : '0';
+        if (!bool(b.daftar_otp_aktif)) daftarOtp.clear();
+      }
+      try {
+        await postgresControlPlane.setSettings(changes, {
+          oleh: adminName(req), aksi: 'UBAH BRANDING', modul: 'branding',
+          detail: `Pengaturan branding sistem (${Object.keys(changes).length} nilai)`,
+          ip: ipOf(req)
+        });
+        const platform = await postgresControlPlane.branding();
+        return json(res, 200, {
+          ok: true, platform, version: platform.version,
+          pesan: 'Branding sistem disimpan & disebarkan ke semua perangkat.'
+        });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
     }
 
     const keys = ['app_nama', 'app_subtitle', 'logo', 'favicon', 'trial_hari', 'paket_default',
@@ -938,9 +1498,17 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- profil akun Super Admin yang sedang masuk ---------- */
-  get('/api/super/profil', (req, res) => {
+  get('/api/super/profil', async (req, res) => {
     const me = guardSuper(req, res);
     if (!me) return;
+    if (postgresAuthStage) {
+      try {
+        const profile = await postgresControlPlane.adminProfile(me.id);
+        return json(res, 200, { ok: true, ...profile, jumlah_admin: profile.admins });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     const admins = saas.sdb.prepare('SELECT id,nama,username,email,aktif,terakhir_masuk,created_at FROM saas_admins ORDER BY id').all();
     json(res, 200, {
       ok: true,
@@ -952,6 +1520,29 @@ module.exports = function mount(apiCtx) {
     const me = guardSuper(req, res);
     if (!me) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      try {
+        const profile = await postgresControlPlane.updateAdminSelf(me.id, b, {
+          verifyPassword: lib.verifyPassword,
+          hashPassword: lib.hashPassword,
+          normalizePhone: lib.normPhone
+        });
+        await postgresControlPlane.recordAudit(profile.nama, 'UBAH PROFIL', 'auth',
+          `Profil Super Admin diperbarui (username ${profile.username}${profile.password_diubah ? ', kata sandi diubah' : ''})`);
+        return json(res, 200, {
+          ok: true,
+          user: {
+            id: profile.id, nama: profile.nama, username: profile.username,
+            email: profile.email, phone: profile.phone
+          },
+          pesan: profile.password_diubah
+            ? 'Profil & kata sandi Super Admin diperbarui.'
+            : 'Profil Super Admin diperbarui.'
+        });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     try {
       const r = saas.adminUpdateSelf(me.id, b);
       saas.logAudit(r.nama, 'UBAH PROFIL', 'auth',
@@ -1041,15 +1632,23 @@ module.exports = function mount(apiCtx) {
     const arr = (superHits.get(ip) || []).filter(t => nowT - t < 300000);
     if (arr.length >= 10) return fail(res, 429, 'Terlalu banyak percobaan masuk. Coba lagi beberapa menit lagi.');
     arr.push(nowT); superHits.set(ip, arr);
-    const admin = saas.adminByUsername(username) || saas.adminByEmail(username);
-    if (!admin || !admin.aktif || !lib.verifyPassword(password, admin.pass_hash)) {
-      saas.logAudit(username || '-', 'LOGIN GAGAL', 'auth', 'Percobaan masuk panel Super Admin', ip);
+    const admin = postgresAuthStage
+      ? await postgresAuth.authenticateAdmin(username, password, ip)
+      : (saas.adminByUsername(username) || saas.adminByEmail(username));
+    if (!admin || !admin.aktif || (!postgresAuthStage && !lib.verifyPassword(password, admin.pass_hash))) {
+      if (!postgresAuthStage) {
+        saas.logAudit(username || '-', 'LOGIN GAGAL', 'auth', 'Percobaan masuk panel Super Admin', ip);
+      }
       return fail(res, 401, 'Akun Super Admin tidak ditemukan atau kata sandi salah.');
     }
     superHits.delete(ip);
-    saas.sdb.prepare('UPDATE saas_admins SET terakhir_masuk=? WHERE id=?').run(lib.nowStamp(), admin.id);
-    apiCtx.createSuperSession(res, admin, req);
-    saas.logAudit(admin.nama, 'LOGIN', 'auth', 'Masuk portal Super Admin', ip);
+    if (postgresAuthStage) {
+      await createPostgresSuperSession(res, admin, req);
+    } else {
+      saas.sdb.prepare('UPDATE saas_admins SET terakhir_masuk=? WHERE id=?').run(lib.nowStamp(), admin.id);
+      apiCtx.createSuperSession(res, admin, req);
+      saas.logAudit(admin.nama, 'LOGIN', 'auth', 'Masuk portal Super Admin', ip);
+    }
     json(res, 200, {
       ok: true, scope: 'super',
       user: { id: admin.id, nama: admin.nama, username: admin.username, role: 'super_admin', role_label: 'Super Admin' }
@@ -1136,6 +1735,42 @@ module.exports = function mount(apiCtx) {
   /* ---------- QRIS & harga ---------- */
   get('/api/super/qris', (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return Promise.all([
+        postgresControlPlane.settings(),
+        postgresControlPlane.branding(),
+        postgresControlPlane.paketList(),
+        postgresControlPlane.kaseraEvents(8)
+      ]).then(([settings, platform, paket, events]) => {
+        const safeSettings = settingsForClient(settings);
+        ['pay_gateway_key', 'pay_gateway_key2', 'pay_gateway_callback'].forEach(key => {
+          safeSettings[key] = '';
+        });
+        const getSetting = (key, fallback = '') =>
+          settings[key] === undefined || settings[key] === null ? fallback : settings[key];
+        const pay = saas.payment.publicConfig(getSetting);
+        pay.callback_url = appBaseUrl(req) ? `${appBaseUrl(req).replace(/\/$/, '')}/api/pay/callback` : '';
+        pay.webhook_url = appBaseUrl(req) ? `${appBaseUrl(req).replace(/\/$/, '')}/api/webhook/kasera` : '';
+        pay.kasera_api = String(getSetting('pay_gateway_kasera_api', 'auto') || 'auto');
+        pay.merchant_set = !!String(getSetting('pay_gateway_merchant') || '').trim();
+        pay.key_set = !!String(getSetting('pay_gateway_key')
+          || (pay.provider === 'kasera' ? process.env.KASERA_API_KEY : '') || '').trim();
+        pay.key2_set = !!String(getSetting('pay_gateway_key2') || '').trim();
+        pay.callback_set = !!String(getSetting('pay_gateway_callback') || '').trim();
+        pay.base_set = !!String(getSetting('pay_gateway_base') || '').trim();
+        pay.webhook_secret_set = !!String(getSetting('pay_gateway_callback')
+          || getSetting('pay_gateway_key2') || process.env.KASERA_WEBHOOK_SECRET || '').trim();
+        pay.events = events;
+        let promo = [];
+        try {
+          const parsed = JSON.parse(String(settings.promo_list || '[]'));
+          promo = Array.isArray(parsed) ? parsed : [];
+        } catch (error) {
+          promo = [];
+        }
+        return json(res, 200, { ok: true, s: safeSettings, promo, paket, platform, pay });
+      }).catch(error => fail(res, 500, error.message));
+    }
     const pay = saas.payConfig(appBaseUrl(req));
     const cfg = saas.gatewayCfg();
     /* kredensial payment gateway TIDAK pernah dikirim balik ke klien */
@@ -1160,6 +1795,65 @@ module.exports = function mount(apiCtx) {
   post('/api/super/qris', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      const changes = {};
+      const fields = ['qris_img', 'rek_nama', 'rek_nomor', 'instruksi_bayar', 'layanan_nama'];
+      for (const key of fields) if (b[key] !== undefined) changes[key] = String(b[key]);
+      if (b.harga_bulanan !== undefined) changes.harga_bulanan = String(money(b.harga_bulanan));
+      if (b.harga_tahunan !== undefined) changes.harga_tahunan = String(money(b.harga_tahunan));
+      if (b.trial_hari !== undefined) {
+        changes.trial_hari = String(Math.max(0, Math.min(365, num(b.trial_hari, 7))));
+      }
+      if (b.pay) {
+        const pay = b.pay;
+        const provider = saas.payment.PROVIDER_KEYS.includes(String(pay.provider || ''))
+          ? String(pay.provider) : 'sandbox';
+        const mode = ['sandbox', 'production'].includes(String(pay.mode || ''))
+          ? String(pay.mode) : 'sandbox';
+        if (pay.gateway_aktif !== undefined) changes.pay_gateway_aktif = bool(pay.gateway_aktif) ? '1' : '0';
+        if (pay.manual_aktif !== undefined) changes.pay_manual_aktif = bool(pay.manual_aktif) ? '1' : '0';
+        changes.pay_gateway_provider = provider;
+        changes.pay_gateway_mode = mode;
+        changes.pay_gateway_expire_menit = String(Math.max(5, Math.min(1440, num(pay.expire_menit, 60))));
+        if (pay.merchant !== undefined) changes.pay_gateway_merchant = String(pay.merchant || '').trim();
+        if (String(pay.key || '').trim()) changes.pay_gateway_key = String(pay.key).trim();
+        if (bool(pay.key_hapus)) changes.pay_gateway_key = '';
+        if (String(pay.key2 || '').trim()) changes.pay_gateway_key2 = String(pay.key2).trim();
+        if (bool(pay.key2_hapus)) changes.pay_gateway_key2 = '';
+        if (String(pay.callback || '').trim()) changes.pay_gateway_callback = String(pay.callback).trim();
+        if (bool(pay.callback_hapus)) changes.pay_gateway_callback = '';
+        if (pay.base !== undefined) changes.pay_gateway_base = String(pay.base || '').trim();
+        if (pay.kasera_api !== undefined) {
+          changes.pay_gateway_kasera_api = ['auto', 'transactions', 'qris'].includes(String(pay.kasera_api))
+            ? String(pay.kasera_api) : 'auto';
+        }
+      }
+      if (Array.isArray(b.promo)) {
+        changes.promo_list = JSON.stringify(b.promo.map(item => ({
+          kode: String(item.kode || '').toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24),
+          persen: Math.max(0, Math.min(100, num(item.persen))),
+          catatan: String(item.catatan || '').slice(0, 80)
+        })).filter(item => item.kode && item.persen > 0).slice(0, 20));
+      }
+      const nextSettings = { ...(await postgresControlPlane.settings()), ...changes };
+      if (nextSettings.pay_gateway_aktif !== '1' && nextSettings.pay_manual_aktif !== '1') {
+        changes.pay_manual_aktif = '1';
+      }
+      try {
+        await postgresControlPlane.setSettings(changes, {
+          oleh: adminName(req), aksi: 'UBAH QRIS', modul: 'qris',
+          detail: 'Pengaturan pembayaran & harga diperbarui'
+        });
+        let promo = [];
+        try { promo = JSON.parse(String(changes.promo_list || nextSettings.promo_list || '[]')); } catch (error) {}
+        return json(res, 200, {
+          ok: true, platform: await postgresControlPlane.branding(), promo,
+          pesan: 'Pengaturan QRIS & harga disimpan.'
+        });
+      } catch (error) {
+        return fail(res, 500, error.message);
+      }
+    }
     const keys = ['qris_img', 'rek_nama', 'rek_nomor', 'instruksi_bayar', 'harga_bulanan', 'harga_tahunan', 'layanan_nama'];
     for (const k of keys) if (b[k] !== undefined) saas.setSetting(k, b[k]);
     if (b.harga_bulanan !== undefined) saas.setSetting('harga_bulanan', String(money(b.harga_bulanan)));
@@ -1207,8 +1901,11 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- legal (TOS & SLA) ---------- */
-  get('/api/super/legal', (req, res) => {
+  get('/api/super/legal', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return json(res, 200, { ok: true, ...(await postgresControlPlane.legal()) });
+    }
     json(res, 200, {
       ok: true,
       tos_judul: saas.setting('tos_judul'), tos_isi: saas.setting('tos_isi'),
@@ -1219,6 +1916,20 @@ module.exports = function mount(apiCtx) {
   post('/api/super/legal', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      const values = {};
+      for (const key of ['tos_judul', 'tos_isi', 'sla_judul', 'sla_isi']) {
+        if (b[key] !== undefined) values[key] = b[key];
+      }
+      values.legal_updated = lib.todayISO();
+      await postgresControlPlane.setSettings(values, {
+        oleh: adminName(req), aksi: 'UBAH LEGAL', modul: 'legal',
+        detail: 'Syarat & Ketentuan / SLA diperbarui'
+      });
+      return json(res, 200, {
+        ok: true, pesan: 'Dokumen legal diperbarui — otomatis tampil di menu Legal & SLA setiap sekolah.'
+      });
+    }
     for (const k of ['tos_judul', 'tos_isi', 'sla_judul', 'sla_isi']) if (b[k] !== undefined) saas.setSetting(k, b[k]);
     saas.setSetting('legal_updated', lib.todayISO());
     saas.logAudit(adminName(req), 'UBAH LEGAL', 'legal', 'Syarat & Ketentuan / SLA diperbarui');
@@ -1226,15 +1937,26 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- tiket (sisi super admin) ---------- */
-  get('/api/super/tiket', (req, res, q) => {
+  get('/api/super/tiket', async (req, res, q) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return json(res, 200, {
+        ok: true, rows: await postgresControlPlane.tiketList({ status: q.status || 'semua' }),
+        status_list: saas.TIKET_STATUS, kategori: saas.TIKET_KATEGORI
+      });
+    }
     json(res, 200, {
       ok: true, rows: saas.tiketList({ status: q.status || 'semua' }),
       status_list: saas.TIKET_STATUS, kategori: saas.TIKET_KATEGORI
     });
   });
-  get('/api/super/tiket/:id', (req, res, q, params) => {
+  get('/api/super/tiket/:id', async (req, res, q, params) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const ticket = await postgresControlPlane.tiketDetail(params.id);
+      if (!ticket) return fail(res, 404, 'Tiket tidak ditemukan.');
+      return json(res, 200, { ok: true, tiket: ticket });
+    }
     const t = saas.tiketDetail(params.id);
     if (!t) return fail(res, 404, 'Tiket tidak ditemukan.');
     json(res, 200, { ok: true, tiket: t });
@@ -1243,6 +1965,15 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        if (b.kirim_wa !== false && b.pesan) {
+          return fail(res, 503, 'Pengiriman WhatsApp belum dialihkan ke PostgreSQL. Matikan opsi kirim WhatsApp lalu kirim balasan.');
+        }
+        const ticket = await postgresControlPlane.tiketBalas(
+          b.id, { dari: 'super', oleh: adminName(req), pesan: b.pesan, status: b.status }
+        );
+        return json(res, 200, { ok: true, tiket: ticket, pesan: 'Balasan tersimpan untuk sekolah.' });
+      }
       const t = saas.tiketBalas(b.id, { dari: 'super', oleh: adminName(req), pesan: b.pesan, status: b.status });
       const tenant = saas.tenantById(t.tenant_id);
       if (tenant && b.kirim_wa !== false && b.pesan) {
@@ -1253,8 +1984,22 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- pengumuman & maintenance ---------- */
-  get('/api/super/pengumuman', (req, res) => {
+  get('/api/super/pengumuman', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const [rows, platform] = await Promise.all([
+        postgresControlPlane.pengumumanList({}),
+        postgresControlPlane.branding()
+      ]);
+      const settings = await postgresControlPlane.settings();
+      return json(res, 200, {
+        ok: true, rows, platform,
+        maintenance: {
+          aktif: String(settings.maintenance_aktif || '0') === '1',
+          pesan: settings.maintenance_pesan || ''
+        }
+      });
+    }
     json(res, 200, {
       ok: true, rows: saas.pengumumanList({}), platform: saas.branding(),
       maintenance: {
@@ -1267,6 +2012,31 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        const settings = {};
+        if (b.maintenance_aktif !== undefined) settings.maintenance_aktif = bool(b.maintenance_aktif) ? '1' : '0';
+        if (b.maintenance_pesan !== undefined) settings.maintenance_pesan = b.maintenance_pesan;
+        if (Object.keys(settings).length) {
+          await postgresControlPlane.setSettings(settings, {
+            oleh: adminName(req), aksi: 'UBAH MAINTENANCE', modul: 'maintenance',
+            detail: 'Pengaturan mode pemeliharaan diperbarui'
+          });
+        }
+        if (b.hapus) {
+          await postgresControlPlane.pengumumanDelete(b.hapus);
+          await postgresControlPlane.recordAudit(adminName(req), 'HAPUS PENGUMUMAN', 'pengumuman', `#${b.hapus}`);
+          return json(res, 200, { ok: true, pesan: 'Pengumuman dihapus.' });
+        }
+        if (b.judul !== undefined) {
+          const result = await postgresControlPlane.pengumumanSave(b);
+          await postgresControlPlane.recordAudit(adminName(req),
+            result.created ? 'TAMBAH PENGUMUMAN' : 'UBAH PENGUMUMAN', 'pengumuman', b.judul);
+        }
+        return json(res, 200, {
+          ok: true, rows: await postgresControlPlane.pengumumanList({}),
+          pesan: 'Pengumuman & mode pemeliharaan disimpan.'
+        });
+      }
       if (b.maintenance_aktif !== undefined) saas.setSetting('maintenance_aktif', bool(b.maintenance_aktif) ? '1' : '0');
       if (b.maintenance_pesan !== undefined) saas.setSetting('maintenance_pesan', b.maintenance_pesan);
       if (b.hapus) {
@@ -1283,8 +2053,16 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- petunjuk pengguna (super admin) ---------- */
-  get('/api/super/panduan', (req, res, q) => {
+  get('/api/super/panduan', async (req, res, q) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const [rows, sekolah, superRows] = await Promise.all([
+        postgresControlPlane.panduanList(q.untuk || null),
+        postgresControlPlane.panduanList('sekolah'),
+        postgresControlPlane.panduanList('super')
+      ]);
+      return json(res, 200, { ok: true, rows, sekolah, super_rows: superRows });
+    }
     json(res, 200, {
       ok: true, rows: saas.panduanList(q.untuk || null),
       sekolah: saas.panduanList('sekolah'), super_rows: saas.panduanList('super')
@@ -1294,6 +2072,16 @@ module.exports = function mount(apiCtx) {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
     try {
+      if (postgresAuthStage) {
+        if (b.hapus) {
+          await postgresControlPlane.panduanDelete(b.hapus);
+          await postgresControlPlane.recordAudit(adminName(req), 'HAPUS PANDUAN', 'panduan', `#${b.hapus}`);
+          return json(res, 200, { ok: true, pesan: 'Petunjuk dihapus.' });
+        }
+        const result = await postgresControlPlane.panduanSave(b);
+        await postgresControlPlane.recordAudit(adminName(req), 'SIMPAN PANDUAN', 'panduan', b.judul);
+        return json(res, 200, { ok: true, id: result.id, pesan: 'Petunjuk pengguna disimpan.' });
+      }
       if (b.hapus) {
         saas.panduanDelete(b.hapus);
         saas.logAudit(adminName(req), 'HAPUS PANDUAN', 'panduan', `#${b.hapus}`);
@@ -1306,14 +2094,31 @@ module.exports = function mount(apiCtx) {
   });
 
   /* ---------- audit log ---------- */
-  get('/api/super/audit', (req, res, q) => {
+  get('/api/super/audit', async (req, res, q) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      return json(res, 200, { ok: true, ...(await postgresControlPlane.auditList(q)) });
+    }
     json(res, 200, { ok: true, ...saas.auditList(q) });
   });
 
   /* ---------- WhatsApp gateway ---------- */
-  get('/api/super/wa', (req, res) => {
+  get('/api/super/wa', async (req, res) => {
     if (!guardSuper(req, res)) return;
+    if (postgresAuthStage) {
+      const [cfg, settings, log] = await Promise.all([
+        postgresControlPlane.waConfig(),
+        postgresControlPlane.settings(),
+        postgresControlPlane.waLogList({})
+      ]);
+      return json(res, 200, {
+        ok: true, cfg, s: settingsForClient(settings), log, template: {
+          tagihan: 'Pengingat: masa aktif layanan {sekolah} berakhir {tanggal}. Tagihan Rp {nominal} dapat dibayar melalui menu Info & Layanan.',
+          suspend: 'Masa aktif layanan {sekolah} telah berakhir. Akun ditangguhkan sementara, silakan perpanjang.',
+          pendaftaran: 'Pendaftaran {sekolah} berhasil. Kode sekolah: {kode}.'
+        }
+      });
+    }
     json(res, 200, {
       ok: true, cfg: saas.waConfig(), s: settingsForClient(),
       log: saas.waLogList({}), template: {
@@ -1326,6 +2131,23 @@ module.exports = function mount(apiCtx) {
   post('/api/super/wa', async (req, res) => {
     if (!guardSuper(req, res)) return;
     const b = await readBody(req);
+    if (postgresAuthStage) {
+      const changes = {};
+      for (const key of ['wa_aktif', 'wa_api_url', 'wa_api_token', 'wa_payload']) {
+        if (b[key] !== undefined) changes[key] = key === 'wa_aktif'
+          ? (bool(b[key]) ? '1' : '0') : b[key];
+      }
+      try {
+        await postgresControlPlane.setSettings(changes, {
+          oleh: adminName(req), aksi: 'UBAH WA', modul: 'wa',
+          detail: 'Konfigurasi gateway WhatsApp'
+        });
+        const cfg = await postgresControlPlane.waConfig();
+        return json(res, 200, { ok: true, cfg, pesan: 'Konfigurasi WhatsApp disimpan.' });
+      } catch (error) {
+        return fail(res, 400, error.message);
+      }
+    }
     for (const k of ['wa_aktif', 'wa_api_url', 'wa_api_token', 'wa_payload']) {
       if (b[k] !== undefined) saas.setSetting(k, k === 'wa_aktif' ? (bool(b[k]) ? '1' : '0') : b[k]);
     }
@@ -1337,6 +2159,14 @@ module.exports = function mount(apiCtx) {
     const b = await readBody(req);
     const tujuan = String(b.telp || '').trim();
     if (!tujuan) return fail(res, 400, 'Nomor tujuan wajib diisi.');
+    if (postgresAuthStage) {
+      const result = await postgresControlPlane.waSend(
+        tujuan, String(b.pesan || 'Uji koneksi gateway WhatsApp dari panel Super Admin.'),
+        { jenis: 'uji' }
+      );
+      if (!result.ok) return fail(res, 400, result.error || 'Gagal mengirim.');
+      return json(res, 200, { ok: true, pesan: 'Pesan uji terkirim.' });
+    }
     const r = await saas.waSend(tujuan, String(b.pesan || 'Uji koneksi gateway WhatsApp dari panel Super Admin.'), { jenis: 'uji' });
     if (!r.ok) return fail(res, 400, r.error || 'Gagal mengirim.');
     json(res, 200, { ok: true, pesan: 'Pesan uji terkirim.' });

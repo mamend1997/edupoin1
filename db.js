@@ -2735,20 +2735,49 @@ function absensiPoinSync(sesi, pencatat, pencatatRole, userId) {
   return { dibuat, diperbarui, dihapus };
 }
 
+const DEFAULT_KATEGORI = [
+  ['Terlambat masuk sekolah', 'pelanggaran', 5, 'Datang setelah bel masuk berbunyi'],
+  ['Tidak memakai atribut lengkap', 'pelanggaran', 5, 'Seragam, dasi, sepatu, atau kaos kaki tidak lengkap'],
+  ['Membolos / keluar kelas tanpa izin', 'pelanggaran', 15, 'Meninggalkan pelajaran tanpa keterangan'],
+  ['Tidak mengerjakan tugas / PR', 'pelanggaran', 5, 'Tugas tidak dikumpulkan tanpa alasan'],
+  ['Menggunakan HP saat KBM', 'pelanggaran', 10, 'Bermain ponsel selama pembelajaran'],
+  ['Berkelahi', 'pelanggaran', 50, 'Perkelahian fisik antar siswa'],
+  ['Merokok / vaping', 'pelanggaran', 40, 'Merokok di lingkungan sekolah'],
+  ['Merusak sarana sekolah', 'pelanggaran', 30, 'Vandalisme dan perusakan fasilitas'],
+  ['Mencuri', 'pelanggaran', 75, 'Mengambil barang milik orang lain'],
+  ['Membuli teman', 'pelanggaran', 35, 'Perundungan verbal maupun fisik'],
+  ['Juara 1 Lomba Akademik', 'prestasi', 40, 'Tingkat kabupaten/provinsi/nasional'],
+  ['Juara 2 Lomba Akademik', 'prestasi', 30, 'Tingkat kabupaten/provinsi/nasional'],
+  ['Juara 3 Lomba Akademik', 'prestasi', 20, 'Tingkat kabupaten/provinsi/nasional'],
+  ['Pengurus OSIS / MPK', 'prestasi', 15, 'Aktif dalam organisasi sekolah'],
+  ['Petugas Upacara / Piket Teladan', 'prestasi', 10, 'Kedisiplinan dan tanggung jawab'],
+  ['Juara Lomba Non-Akademik', 'prestasi', 25, 'Olahraga, seni, atau keterampilan'],
+  ['Membantu Kegiatan Sekolah', 'prestasi', 10, 'Kontribusi sukarela pada kegiatan sekolah']
+];
+const DEFAULT_ABSENSI_KATEGORI = [
+  {
+    key: 'absensi_alfa', nama: 'Alpha / Tidak Hadir Tanpa Keterangan', jenis: 'pelanggaran',
+    poin: 5, keterangan: 'Dibuat otomatis dari absensi siswa (status Alpha). Ubah poin di halaman ini bila perlu.'
+  },
+  {
+    key: 'absensi_bolos', nama: 'Bolos / Keluar Kelas Tanpa Izin', jenis: 'pelanggaran',
+    poin: 10, keterangan: 'Dibuat otomatis dari absensi siswa (status Bolos). Ubah poin di halaman ini bila perlu.'
+  }
+];
+
 /** pastikan kategori otomatis & bank soal bawaan tersedia (idempoten) */
 function seedFiturBaru() {
   /* 1) kategori poin otomatis dari absensi */
-  const autoCats = [
-    { key: 'absensi_alfa', nama: 'Alpha / Tidak Hadir Tanpa Keterangan', poin: Number(getSetting('absensi_poin_alfa', 5)) || 5,
-      ket: 'Dibuat otomatis dari absensi siswa (status Alpha). Ubah poin di halaman ini bila perlu.' },
-    { key: 'absensi_bolos', nama: 'Bolos / Keluar Kelas Tanpa Izin', poin: Number(getSetting('absensi_poin_bolos', 10)) || 10,
-      ket: 'Dibuat otomatis dari absensi siswa (status Bolos). Ubah poin di halaman ini bila perlu.' }
-  ];
+  const autoCats = DEFAULT_ABSENSI_KATEGORI.map(category => ({
+    ...category,
+    poin: Number(getSetting(category.key === 'absensi_alfa' ? 'absensi_poin_alfa' : 'absensi_poin_bolos',
+      category.poin)) || category.poin
+  }));
   for (const c of autoCats) {
     if (db.prepare('SELECT id FROM kategori WHERE auto_key=?').get(c.key)) continue;
     const urut = (db.prepare('SELECT COALESCE(MAX(urut),0) m FROM kategori').get().m || 0) + 1;
     db.prepare('INSERT INTO kategori(nama,jenis,poin,keterangan,aktif,urut,auto_key) VALUES(?,?,?,?,1,?,?)')
-      .run(c.nama, 'pelanggaran', Math.max(1, c.poin), c.ket, urut, c.key);
+      .run(c.nama, c.jenis, Math.max(1, c.poin), c.keterangan, urut, c.key);
   }
   /* 2) jenis layanan BK */
   if (!db.prepare('SELECT COUNT(*) c FROM bk_jenis').get().c) {
@@ -2858,29 +2887,8 @@ function seed() {
     /* kategori poin */
     if (!db.prepare('SELECT COUNT(*) c FROM kategori').get().c) {
       const ins = db.prepare('INSERT INTO kategori(nama,jenis,poin,keterangan,aktif,urut) VALUES(?,?,?,?,1,?)');
-      const pel = [
-        ['Terlambat masuk sekolah', 5, 'Datang setelah bel masuk berbunyi'],
-        ['Tidak memakai atribut lengkap', 5, 'Seragam, dasi, sepatu, atau kaos kaki tidak lengkap'],
-        ['Membolos / keluar kelas tanpa izin', 15, 'Meninggalkan pelajaran tanpa keterangan'],
-        ['Tidak mengerjakan tugas / PR', 5, 'Tugas tidak dikumpulkan tanpa alasan'],
-        ['Menggunakan HP saat KBM', 10, 'Bermain ponsel selama pembelajaran'],
-        ['Berkelahi', 50, 'Perkelahian fisik antar siswa'],
-        ['Merokok / vaping', 40, 'Merokok di lingkungan sekolah'],
-        ['Merusak sarana sekolah', 30, 'Vandalisme dan perusakan fasilitas'],
-        ['Mencuri', 75, 'Mengambil barang milik orang lain'],
-        ['Membuli teman', 35, 'Perundungan verbal maupun fisik']
-      ];
-      pel.forEach((p, i) => ins.run(p[0], 'pelanggaran', p[1], p[2], i + 1));
-      const pres = [
-        ['Juara 1 Lomba Akademik', 40, 'Tingkat kabupaten/provinsi/nasional'],
-        ['Juara 2 Lomba Akademik', 30, 'Tingkat kabupaten/provinsi/nasional'],
-        ['Juara 3 Lomba Akademik', 20, 'Tingkat kabupaten/provinsi/nasional'],
-        ['Pengurus OSIS / MPK', 15, 'Aktif dalam organisasi sekolah'],
-        ['Petugas Upacara / Piket Teladan', 10, 'Kedisiplinan dan tanggung jawab'],
-        ['Juara Lomba Non-Akademik', 25, 'Olahraga, seni, atau keterampilan'],
-        ['Membantu Kegiatan Sekolah', 10, 'Kontribusi sukarela pada kegiatan sekolah']
-      ];
-      pres.forEach((p, i) => ins.run(p[0], 'prestasi', p[1], p[2], i + 1));
+      DEFAULT_KATEGORI.forEach((category, i) =>
+        ins.run(category[0], category[1], category[2], category[3], i + 1));
     }
 
     /* kelas + siswa contoh */
@@ -4929,7 +4937,8 @@ module.exports = {
   waFill, waTemplateAlfa, waTemplateIzin, waLogAdd, waSudahKirim,
   BOTTOM_NAV_DEFAULT, BOTTOM_NAV_MAX, bottomNavConfig, bottomNavFor, setBottomNav,
   absensiWaText, absensiPurgeFoto, absensiSesiByToken, siswaOfKelas,
-  DEFAULT_STATUS, DEFAULT_NAV, DEFAULT_PERMS, HARI, TL_JENIS, TL_STATUS, LOKASI_DEFAULT, SANKSI_DEFAULT,
+  DEFAULT_STATUS, DEFAULT_NAV, DEFAULT_PERMS, DEFAULT_KATEGORI, DEFAULT_ABSENSI_KATEGORI,
+  SETTINGS_DEFAULT, HARI, TL_JENIS, TL_STATUS, LOKASI_DEFAULT, SANKSI_DEFAULT,
   getSetting, setSetting, allSettings, setAppNamaGlobal, jsonSetting, statusRules, diniConfig, formConfig, navConfig, statusOf,
   lokasiList, sanksiRules, sanksiOf, jurnalConfig, tindakLanjutRows, tindakLanjutStats, jurnalRows, polaPelanggaran,
   waConfig, waLastMap, waLockOf, waMessage, waSend, waJadwalConfig,

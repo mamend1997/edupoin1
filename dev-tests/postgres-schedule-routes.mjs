@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import mountScheduleRoutes from '../postgres-schedule-routes.js';
+
+function setup() {
+  const routes = new Map();
+  const calls = [];
+  const add = method => (path, fn, options) => {
+    routes.set(`${method} ${path}`, { fn, options });
+  };
+  const tenant = { id: 44, status: 'aktif', lifetime: 1 };
+  const user = { id: 7, nama: 'Admin PG', role: 'admin' };
+  const savedSettings = [];
+  const tenantSettings = { sekolah_nama: 'Sekolah PG' };
+  const api = {
+    get: add('GET'), post: add('POST'), del: add('DELETE'),
+    json: (_res, status, body) => ({ status, body }),
+    fail: (_res, status, message, extra) => ({ status, body: { ok: false, error: message, ...extra } }),
+    readBody: async req => req.body || {},
+    contextOf: req => Object.prototype.hasOwnProperty.call(req, 'context')
+      ? req.context : { scope: 'tenant', tenant, user },
+    controlPlane: {
+      async settings() { return {}; },
+      async tenantFeatureAllowed() { return true; },
+      async tenantCan() { return true; }
+    },
+    tenantData: {
+      async resolveYear() { return { selected: { id: 12, nama: '2026/2027' } }; },
+      async saveSettingValues(...args) {
+        savedSettings.push(args);
+        Object.assign(tenantSettings, args[2]);
+      },
+      async scheduleMatrix() {
+        return {
+          ta: 12, ta_nama: '2026/2027', config: { hari: [1], sesi: [] },
+          hari_label: ['Minggu', 'Senin'], kelas: [], guru: [], rows: [], ruang: []
+        };
+      },
+      async settings() { return { ...tenantSettings }; }
+    },
+    scheduleData: {
+      async saveSlot(...args) { calls.push(['saveSlot', ...args]); return { ok: true, id: 91 }; },
+      async moveSlot(...args) { calls.push(['moveSlot', ...args]); return { ok: true, id: 91 }; },
+      async duplicateSlot(...args) { calls.push(['duplicateSlot', ...args]); return { ok: true, id: 92 }; },
+      async deleteSlot(...args) { calls.push(['deleteSlot', ...args]); return { ok: true, jumlah: 1 }; },
+      async deleteSlots(...args) { calls.push(['deleteSlots', ...args]); return { ok: true, jumlah: 1 }; },
+      async saveRoom(...args) { calls.push(['saveRoom', ...args]); return { ok: true, id: 30 }; },
+      async deleteRoom(...args) { calls.push(['deleteRoom', ...args]); return { ok: true }; },
+      async importPreview(...args) { calls.push(['importPreview', ...args]); return { ok: true, rows: [] }; },
+      async importCommit(...args) { calls.push(['importCommit', ...args]); return { ok: true, masuk: 1 }; },
+      async publicSettings() { return { token: '0044.jp.aabb', aktif: true }; },
+      async savePublic(...args) { calls.push(['savePublic', ...args]); return { ok: true, token: '0044.jp.aabb', aktif: true }; }
+    },
+    dbm: { userRoleList: () => ['admin'], HARI_LABEL: ['Minggu', 'Senin'] },
+    lib: { xlsxBuffer: () => Buffer.from('xlsx'), esc: value => String(value) },
+    identity: { async recordTenantAudit() {} },
+    ipOf: () => '127.0.0.1',
+    today: () => '2027-01-03'
+  };
+  mountScheduleRoutes(api);
+  return { routes, calls, api, tenant, user, savedSettings };
+}
+
+test('schedule routes are explicitly PostgreSQL tenant routes and dispatch writes through the PG service', async () => {
+  const { routes, calls, api, tenant, user } = setup();
+  for (const route of routes.values()) {
+    assert.equal(route.options?.postgresTenant, true);
+  }
+  const response = await routes.get('POST /api/jadwal/slot').fn(
+    { body: { ta: 12, hari: 1 } }, {}, {}, {}
+  );
+  assert.equal(response.status, 200);
+  assert.equal(calls[0][0], 'saveSlot');
+  assert.equal(calls[0][1], tenant.id);
+  assert.equal(calls[0][2], user);
+  assert.deepEqual(calls[0][3], { ta: 12, hari: 1 });
+  assert.equal(calls[0][4], '127.0.0.1');
+
+  const moved = await routes.get('POST /api/jadwal/move').fn(
+    { body: { id: 91, hari: 1, sesi: 2 } }, {}, {}, {}
+  );
+  assert.equal(moved.status, 200);
+  assert.equal(calls[1][0], 'moveSlot');
+
+  const duplicated = await routes.get('POST /api/jadwal/duplikat').fn(
+    { body: { id: 91, hari: 1, sesi: 3 } }, {}, {}, {}
+  );
+  assert.equal(duplicated.status, 200);
+  assert.equal(calls[2][0], 'duplicateSlot');
+  assert.deepEqual(calls[2][3], { id: 91, hari: 1, sesi: 3 });
+});
+
+test('write routes reject missing authorization and public exports require a valid prefixed tenant token', async () => {
+  const { routes, calls } = setup();
+  const denied = await routes.get('POST /api/jadwal/reset').fn(
+    { body: { ta: 12 }, context: null }, {}, {}, {}
+  );
+  assert.equal(denied, undefined);
+  assert.equal(calls.length, 0);
+
+  const publicRoute = routes.get('GET /api/public/jadwal/:token');
+  const valid = await publicRoute.fn(
+    { __postgresPublicTenant: { id: 44 } }, {}, {}, { token: '0044.jp.aabb' }
+  );
+  assert.equal(valid.status, 200);
+  assert.equal(valid.body.ok, true);
+
+  const invalid = await publicRoute.fn(
+    { __postgresPublicTenant: { id: 44 } }, {}, {}, { token: '0044.jp.wrong' }
+  );
+  assert.equal(invalid.status, 404);
+});
+
+test('schedule print design validates before saving and persists normalized PostgreSQL settings', async () => {
+  const { routes, savedSettings, tenant, user } = setup();
+  const invalid = await routes.get('POST /api/jadwal/desain').fn(
+    { body: { judul: '  ', tampil: { kode: 0, nama: 0 } } }, {}, {}, {}
+  );
+  assert.equal(invalid.status, 400);
+  assert.equal(savedSettings.length, 0);
+
+  const response = await routes.get('POST /api/jadwal/desain').fn(
+    { body: {
+      judul: ' Jadwal Utama ', semester: 'Genap', tempat: 'Ciamis',
+      pengawas_tampil: 0, kepala_nama: 'Kepala PG',
+      tampil: { kode: 1, nama: 0, kolomJam: 999, kolomFont: 5 }
+    } }, {}, {}, {}
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.body.desain.judul, 'Jadwal Utama');
+  assert.equal(response.body.desain.kepala_nama, 'Kepala PG');
+  assert.deepEqual(response.body.tampil, {
+    kode: 1, nama: 0, guru: 1, ruang: 0, gabungan: 1, kolomJam: 200, kolomFont: 6
+  });
+  assert.equal(savedSettings.length, 1);
+  assert.equal(savedSettings[0][0], tenant.id);
+  assert.equal(savedSettings[0][1], user);
+  assert.equal(savedSettings[0][2].jadwal_judul, 'Jadwal Utama');
+});

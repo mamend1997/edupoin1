@@ -118,11 +118,40 @@ function createPostgresDatabase(pool) {
     });
   }
 
+  async function ensureTenantSchema(tenantId) {
+    const schema = schemaForTenantId(tenantId);
+    const quotedSchema = quoteSchema(schema);
+    const template = quoteSchema('tenant_template');
+    return transaction(async () => {
+      await query(`CREATE SCHEMA IF NOT EXISTS ${quotedSchema}`);
+      const tables = await query(
+        'SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=$1 ORDER BY tablename',
+        ['tenant_template']
+      );
+      if (!tables.rows.length) throw new Error('Schema tenant_template belum memiliki tabel untuk provisioning.');
+      for (const row of tables.rows) {
+        const table = quoteIdentifier(row.tablename);
+        await query(`CREATE TABLE IF NOT EXISTS ${quotedSchema}.${table} (LIKE ${template}.${table} INCLUDING ALL)`);
+      }
+      return schema;
+    });
+  }
+
+  async function dropTenantSchema(tenantId) {
+    const schema = schemaForTenantId(tenantId);
+    return transaction(async () => {
+      await query(`DROP SCHEMA IF EXISTS ${quoteSchema(schema)} CASCADE`);
+      return schema;
+    });
+  }
+
   return Object.freeze({
     query,
     withSchema,
     transaction,
     createTenantSchema,
+    ensureTenantSchema,
+    dropTenantSchema,
     schemaForTenantId,
     close: () => pool.end()
   });

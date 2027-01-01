@@ -2040,7 +2040,8 @@ init();
 
 module.exports = {
   sdb, SAAS_DB, DATA_DIR, SEKOLAH_DIR, now, today, addDays, addMonths,
-  setting, setSetting, settings, assistantConfig, branding, brandingVersion, bumpBranding, isOn, clearBrandCache, promos, promoFind,
+  setting, setSetting, settings, settingsDefaults: () => ({ ...DEFAULTS }),
+  assistantConfig, branding, brandingVersion, bumpBranding, isOn, clearBrandCache, promos, promoFind,
   logAudit, auditList,
   paketList, paketByKode, savePaket, deletePaket, fiturPaket, allowedFeatures, parseFitur,
   tenants, tenantById, tenantUtama, tenantByKode, tenantBySlug, tenantByDomain, tenantByPortalSlug,

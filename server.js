@@ -23,6 +23,52 @@ const postgres = process.env.DATABASE_URL
     connectionTimeoutMillis: 5000
   }))
   : null;
+const postgresAuthStage = process.env.POSTGRES_AUTH_STAGE === '1';
+if (postgresAuthStage && !postgres) {
+  throw new Error('POSTGRES_AUTH_STAGE=1 memerlukan DATABASE_URL.');
+}
+const postgresIdentity = postgres
+  ? require('./postgres-identity').createPostgresIdentityStore(postgres, { now: dbm.now })
+  : null;
+const postgresControlPlane = postgresAuthStage
+  ? require('./postgres-control-plane').createPostgresControlPlane(postgres, postgresIdentity, {
+    today: lib.todayISO,
+    now: dbm.now,
+    isOn: saas.isOn,
+    settingsDefaults: saas.settingsDefaults,
+    payment: saas.payment,
+    normalizePhone: lib.normPhone,
+    dbm,
+    hashPassword: lib.hashPassword,
+    slugIsReserved: saas.slugIsReserved,
+    randomPassword: () => saas.randomPassword(12)
+  })
+  : null;
+const postgresTenantData = postgresAuthStage
+  ? require('./postgres-tenant-data').createPostgresTenantData(
+    postgres, postgresIdentity, dbm, {
+      now: dbm.now, hashPassword: lib.hashPassword, verifyPassword: lib.verifyPassword,
+      normalizePhone: lib.normPhone, settingKeys: () => SETTING_KEYS,
+      globalAppName: () => saas.branding().app_nama,
+      isWebsite: value => isWebsite(value),
+      normalizeWebsite: value => normWebsite(value)
+    }
+  )
+  : null;
+const postgresAuth = postgresAuthStage
+  ? require('./postgres-auth').createPostgresAuth(postgresIdentity, {
+    verifyPassword: lib.verifyPassword,
+    now: dbm.now
+  })
+  : null;
+const postgresContext = postgresAuthStage
+  ? require('./postgres-context').createPostgresContextLoader(postgresIdentity, {
+    parseCookies,
+    cookieTenant: 'stt_tenant',
+    cookieSession: 'stt_sid',
+    cookieSuper: 'stt_super'
+  })
+  : null;
 if (process.env.POSTGRES_FEEDBACK === '1' && !postgres) {
   throw new Error('POSTGRES_FEEDBACK=1 memerlukan DATABASE_URL.');
 }
@@ -41,6 +87,61 @@ const COOKIE = 'stt_sid';          // sesi pengguna sekolah (tenant)
 const COOKIE_SUPER = 'stt_super';  // sesi Super Admin platform
 const COOKIE_TENANT = 'stt_tenant';// kode sekolah terakhir (untuk portal & login)
 const APP_VERSION = '1.0.0';
+const POSTGRES_AUTH_STAGE_ALLOWED = new Set([
+  '/api/login', '/api/super/login', '/api/session/touch',
+  '/api/session/info', '/api/logout', '/api/bootstrap',
+  '/api/daftar/otp', '/api/daftar',
+  '/api/public/config',
+  '/api/langganan', '/api/langganan/bayar',
+  '/api/langganan/gateway/status', '/api/langganan/gateway/simulasi',
+  '/api/domain', '/api/domain/cek',
+  '/api/tiket', '/api/tiket/balas',
+  '/api/panduan', '/api/legal',
+  '/api/pay/callback', '/api/webhook/kasera',
+  '/api/super/dashboard', '/api/super/sekolah',
+  '/api/super/sekolah/simpan', '/api/super/sekolah/status',
+  '/api/super/sekolah/perpanjang', '/api/super/sekolah/domain',
+  '/api/super/sekolah/domain/cek',
+  '/api/super/sekolah/lifetime', '/api/super/sekolah/fitur',
+  '/api/super/sekolah/password', '/api/super/sekolah/hapus',
+  '/api/super/sekolah/hapus-permanen',
+  '/api/super/tiket', '/api/super/tiket/balas', '/api/super/menu-default',
+  '/api/super/pengumuman', '/api/super/panduan', '/api/super/audit',
+  '/api/super/wa', '/api/super/wa/uji',
+  '/api/super/paket', '/api/super/paket/hapus', '/api/super/paket/toggle', '/api/super/profil',
+  '/api/super/legal', '/api/super/branding', '/api/super/pembayaran',
+  '/api/super/pembayaran/verifikasi', '/api/super/tagihan/buat',
+  '/api/super/qris', '/api/super/cron',
+  '/api/super/backup', '/api/super/backup/zip', '/api/super/backup/sql',
+  '/api/super/backup/restore', '/api/super/backup/telegram',
+  '/api/super/backup/telegram/uji', '/api/super/backup/kirim'
+]);
+const POSTGRES_TENANT_ALLOWED = new Set([
+  '/api/dashboard', '/api/master', '/api/form-master',
+  '/api/laporan/rekap', '/api/rekap/print', '/api/export/rekap.xlsx', '/api/export/rekap.doc',
+  '/api/kejadian', '/api/kejadian/save', '/api/kejadian/bulk-delete',
+  '/api/tindak-lanjut', '/api/tindak-lanjut/save',
+  '/api/jurnal', '/api/jurnal/save',
+  '/api/settings', '/api/settings/save', '/api/settings/nav', '/api/settings/tahun', '/api/storage',
+  '/api/tahun', '/api/tahun/save',
+  '/api/tahun/delete',
+  '/api/jadwal', '/api/jadwal/pengaturan',
+  '/api/tingkat', '/api/tingkat/terapkan',
+  '/api/users', '/api/users/save', '/api/users/bulk-delete', '/api/users-template.xlsx',
+  '/api/users/import/preview', '/api/users/import/commit', '/api/profile/save', '/api/permissions',
+  '/api/trash', '/api/trash/restore', '/api/trash/delete',
+  '/api/siswa', '/api/siswa/save', '/api/siswa/bulk',
+  '/api/siswa-template.xlsx', '/api/siswa/import/preview', '/api/siswa/import/commit',
+  '/api/kelas', '/api/kelas/save', '/api/kelas/bulk-delete',
+  '/api/kelas-template.xlsx', '/api/kelas/import/preview', '/api/kelas/import/commit',
+  '/api/mapel', '/api/mapel/save', '/api/mapel/template.xlsx',
+  '/api/mapel/import/preview', '/api/mapel/import/commit',
+  '/api/kategori', '/api/kategori/save', '/api/kategori/bulk-delete',
+  '/api/kategori-template.xlsx', '/api/kategori/import/preview', '/api/kategori/import/commit',
+  '/api/backup/json', '/api/backup/zip', '/api/backup/info', '/api/backup/restore',
+  '/api/backup/telegram', '/api/backup/telegram/uji', '/api/backup/telegram/kirim',
+  '/api/files', '/api/files/delete', '/api/upload'
+]);
 
 /* ============================ util ============================ */
 const json = (res, code, body) => {
@@ -248,12 +349,40 @@ function refreshSessionCookie(res, ctx) {
 function destroySession(req, res, scope) {
   const c = contextOf(req);
   if (scope === 'super') {
-    if (c.sidS) saas.sessionDelete(c.sidS);
+    const sid = c.sidS || (c.scope === 'super' ? c.sid : null);
+    const deleted = sid
+      ? (postgresAuthStage ? postgresAuth.sessionDelete(sid) : saas.sessionDelete(sid))
+      : Promise.resolve();
     setCookie(res, COOKIE_SUPER, '', 0);
-    return;
+    return deleted;
   }
-  if (c.sid) saas.sessionDelete(c.sid);
+  const deleted = c.sid
+    ? (postgresAuthStage ? postgresAuth.sessionDelete(c.sid) : saas.sessionDelete(c.sid))
+    : Promise.resolve();
   setCookie(res, COOKIE, '', 0);
+  return deleted;
+}
+
+async function createPostgresSession(res, user, req, tenant) {
+  const sid = crypto.randomBytes(24).toString('hex');
+  const scope = tenant ? 'tenant' : 'super';
+  await postgresAuth.createSession(sid, {
+    scope, user, tenant, ua: req ? req.headers['user-agent'] : ''
+  });
+  if (tenant) {
+    setCookie(res, COOKIE, sid, 365 * 86400);
+    cookieValue(res, COOKIE_TENANT, tenant.kode, 365 * 86400);
+  } else {
+    setCookie(res, COOKIE_SUPER, sid, 365 * 86400);
+  }
+  return sid;
+}
+
+async function createPostgresSuperSession(res, admin, req) {
+  return createPostgresSession(res, admin, req, null);
+}
+async function createPostgresTenantSession(res, user, req, tenant) {
+  return createPostgresSession(res, user, req, tenant);
 }
 
 /* ---------- RBAC + kendali paket/tenant ---------- */
@@ -367,7 +496,7 @@ function isMaintenance() {
    Kolom minimal: NAMA + POIN. JENIS (pelanggaran/prestasi) & KETERANGAN opsional.
    Baris tanpa nama/poin valid dilaporkan sebagai error; kategori dengan nama+jenis
    yang sama ditandai duplikat dan dilewati. */
-function importKategoriPreview(buf, filename) {
+function importKategoriPreview(buf, filename, catalogs) {
   const rows = rowsOf(buf, filename);
   const headerIdx = rows.findIndex(row => {
     const head = (row || []).map(c => normName(txt(c)));
@@ -387,7 +516,8 @@ function importKategoriPreview(buf, filename) {
   if (cNama < 0) throw new Error('Kolom NAMA wajib ada pada berkas import.');
   if (cPoin < 0) throw new Error('Kolom POIN wajib ada pada berkas import.');
 
-  const ada = db.prepare('SELECT id,nama,jenis FROM kategori').all();
+  const ada = catalogs && Array.isArray(catalogs.kategori)
+    ? catalogs.kategori : db.prepare('SELECT id,nama,jenis FROM kategori').all();
   const kunci = (nama, jenis) => normName(nama) + '|' + jenis;
   const terpakai = new Set(ada.map(k => kunci(k.nama, k.jenis)));
   const terlihat = new Set();
@@ -421,6 +551,72 @@ function importKategoriPreview(buf, filename) {
     });
   }
   return out;
+}
+
+function importMapelPreview(buf, filename, catalogs) {
+  const raw = rowsOf(buf, filename);
+  if (!raw.length) throw new Error('Berkas kosong / tidak terbaca.');
+  const headerIdx = raw.findIndex(row => {
+    const head = (row || []).map(cell => normName(txt(cell)));
+    const cNama = headerColumn(head, 'nama mapel', 'nama mata pelajaran', 'nama');
+    const cKode = headerColumn(head, 'kode', 'kode mapel');
+    const cGuru = headerColumn(head, 'guru', 'guru pengampu');
+    return cNama >= 0 && [cKode, cGuru].some(index => index >= 0 && index !== cNama);
+  });
+  if (headerIdx < 0) {
+    throw new Error('Header kolom (KODE, NAMA MAPEL, KELOMPOK, MAKS JAM/HARI, GURU PENGAMPU) tidak ditemukan.');
+  }
+  const head = raw[headerIdx].map(cell => normName(txt(cell)));
+  const col = (...names) => headerColumn(head, ...names);
+  const cKode = col('kode', 'kode mapel');
+  const cNama = col('nama mapel', 'nama mata pelajaran', 'nama');
+  const cKelompok = col('kelompok');
+  const cMax = col('maks jam', 'max jam', 'jam/hari', 'jam per hari');
+  const cGuru = col('guru pengampu', 'guru');
+  const users = catalogs && Array.isArray(catalogs.users) ? catalogs.users : [];
+  const existing = catalogs && Array.isArray(catalogs.mapel) ? catalogs.mapel : [];
+  const normalized = value => String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const findTeacher = value => {
+    const wanted = normalized(value);
+    return users.find(user => normalized(user.username) === wanted)
+      || users.find(user => normalized(user.nama) === wanted) || null;
+  };
+  const byCode = new Map(existing.map(row => [String(row.kode || '').toUpperCase(), row]));
+  const seen = new Set();
+  const output = [];
+  for (let index = headerIdx + 1; index < raw.length; index++) {
+    const cells = raw[index] || [];
+    const value = column => column >= 0 ? txt(cells[column]) : '';
+    const name = value(cNama);
+    if (!name || /^(jumlah|total|keterangan|catatan|petunjuk)\b/i.test(name)) continue;
+    const code = value(cKode).toUpperCase();
+    const group = value(cKelompok);
+    const maxRaw = value(cMax);
+    const maxDaily = maxRaw ? Math.round(Number(String(maxRaw).replace(/[^0-9]/g, '')) || 0) : 0;
+    const teachers = [];
+    const unknownTeachers = [];
+    for (const part of value(cGuru).split(/[,;/|]+/).map(item => item.trim()).filter(Boolean)) {
+      const teacher = findTeacher(part);
+      if (teacher) teachers.push({ id: Number(teacher.id), nama: teacher.nama });
+      else unknownTeachers.push(part);
+    }
+    const errors = [];
+    if (code && !/^[A-Z0-9._-]{2,12}$/.test(code)) {
+      errors.push('Kode mapel 2–12 karakter (huruf/angka/titik/garis).');
+    }
+    if (maxRaw && !(maxDaily >= 0 && maxDaily <= 12)) errors.push('Maks jam/hari harus 0–12.');
+    if (unknownTeachers.length) errors.push(`Guru tidak ditemukan: ${unknownTeachers.join(', ')}`);
+    const key = code || `nama:${normName(name)}`;
+    if (seen.has(key)) errors.push('Duplikat di dalam berkas ini');
+    seen.add(key);
+    const match = code ? byCode.get(code) : existing.find(row => normalized(row.nama) === normalized(name));
+    output.push({
+      baris: index + 1, kode: code, nama: name, kelompok: group,
+      max_jam_hari: maxDaily, guru: teachers, guru_nama: teachers.map(item => item.nama).join(', '),
+      aksi: match ? 'perbarui' : 'baru', error: errors.join(' • ')
+    });
+  }
+  return output;
 }
 
 /* ============================ PORTAL PUBLIK SISWA ============================
@@ -538,7 +734,7 @@ function parseDOB(v) {
   return '';
 }
 
-function importSiswaPreview(buf, filename) {
+function importSiswaPreview(buf, filename, catalogs) {
   const rows = rowsOf(buf, filename);
   const headerIdx = headerRowIndex(rows,
     ['nama', 'nama siswa', 'nama lengkap'], ['kelas', 'kelas siswa', 'rombel']);
@@ -549,8 +745,10 @@ function importSiswaPreview(buf, filename) {
     cGender = col('jenis kelamin', 'gender', 'jk'), cTgl = col('tanggal lahir', 'tgl lahir'),
     cHp = col('hp', 'wa', 'telepon', 'kontak');
   if (cNama < 0) throw new Error('Kolom NAMA wajib ada pada berkas import.');
-  const kelasMap = new Map(dbm.kelasList().map(k => [normName(k.nama), k]));
-  const existing = db.prepare('SELECT id,nama,nis,nisn,kelas_id FROM siswa').all();
+  const kelasRows = catalogs && Array.isArray(catalogs.kelas) ? catalogs.kelas : dbm.kelasList();
+  const kelasMap = new Map(kelasRows.map(k => [normName(k.nama), k]));
+  const existing = catalogs && Array.isArray(catalogs.siswa)
+    ? catalogs.siswa : db.prepare('SELECT id,nama,nis,nisn,kelas_id FROM siswa').all();
   const byNisn = new Map(existing.filter(s => s.nisn).map(s => [String(s.nisn), s]));
   const byNis = new Map(existing.filter(s => s.nis).map(s => [String(s.nis), s]));
   const byName = new Map(existing.map(s => [normName(s.nama) + '|' + (s.kelas_id || 0), s]));
@@ -589,7 +787,7 @@ function importSiswaPreview(buf, filename) {
   return out;
 }
 
-function importKelasPreview(buf, filename) {
+function importKelasPreview(buf, filename, catalogs) {
   const rows = rowsOf(buf, filename);
   const headerIdx = headerRowIndex(rows, ['nama kelas', 'kelas'], ['tingkat', 'level']);
   if (headerIdx < 0) throw new Error('Header kolom (NAMA KELAS, TINGKAT, JURUSAN, WALI KELAS) tidak ditemukan.');
@@ -597,8 +795,11 @@ function importKelasPreview(buf, filename) {
   const col = (...n) => headerColumn(head, ...n);
   const cNama = col('nama kelas', 'kelas'), cTingkat = col('tingkat'), cJur = col('jurusan'),
     cWali = col('wali kelas', 'wali');
-  const wali = new Map(dbm.waliUsers().map(u => [normName(u.nama), u]));
-  const existing = new Set(dbm.kelasList().map(k => normName(k.nama)));
+  const levels = catalogs && Array.isArray(catalogs.tingkat) ? catalogs.tingkat : dbm.tingkatList();
+  const waliRows = catalogs && Array.isArray(catalogs.wali) ? catalogs.wali : dbm.waliUsers();
+  const classRows = catalogs && Array.isArray(catalogs.kelas) ? catalogs.kelas : dbm.kelasList();
+  const wali = new Map(waliRows.map(u => [normName(u.nama), u]));
+  const existing = new Set(classRows.map(k => normName(k.nama)));
   const seen = new Set();
   const out = [];
   for (let i = headerIdx + 1; i < rows.length; i++) {
@@ -606,11 +807,11 @@ function importKelasPreview(buf, filename) {
     const nama = cNama >= 0 ? txt(r[cNama]) : '';
     if (!nama) continue;
     let tingkat = (cTingkat >= 0 ? txt(r[cTingkat]) : '').toUpperCase().replace(/[^IVX0-9]/g, '');
-    if (!dbm.tingkatList().some(x => String(x).toUpperCase() === tingkat)) {
+    if (!levels.some(x => String(x).toUpperCase() === tingkat)) {
       const m = /\b(XII|XI|IX|X|VIII|VII|VI|IV|V|III|II|I)\b/i.exec(nama);
       tingkat = m ? m[1].toUpperCase() : '';
     }
-    tingkat = normalisasiTingkat(tingkat, nama);
+    tingkat = normalisasiTingkat(tingkat, nama, levels);
     const waliNama = cWali >= 0 ? txt(r[cWali]) : '';
     const w = wali.get(normName(waliNama));
     const errs = [];
@@ -644,7 +845,7 @@ function roleOf(raw) {
   const key = k.replace(/\s+/g, '_');
   return dbm.ROLES.includes(key) ? key : '';
 }
-function importUsersPreview(buf, filename) {
+function importUsersPreview(buf, filename, existingUsers) {
   const rows = rowsOf(buf, filename);
   const headerIdx = headerRowIndex(rows, ['nama', 'nama lengkap'], ['username', 'user']);
   if (headerIdx < 0) throw new Error('Header kolom (NAMA, JABATAN, USERNAME, ROLE, NIP, NO HP, KATA SANDI) tidak ditemukan.');
@@ -654,7 +855,8 @@ function importUsersPreview(buf, filename) {
     cRole = col('role', 'peran'), cNip = col('nip'), cHp = col('hp', 'wa', 'telepon', 'kontak'),
     cPass = col('sandi', 'password', 'pass');
   if (cNama < 0 || cUser < 0) throw new Error('Kolom NAMA dan USERNAME wajib ada pada berkas import.');
-  const existing = db.prepare('SELECT id,username FROM users').all();
+  const existing = Array.isArray(existingUsers)
+    ? existingUsers : db.prepare('SELECT id,username FROM users').all();
   const byUser = new Set(existing.map(u => String(u.username).toLowerCase()));
   const seen = new Set();
   const out = [];
@@ -695,6 +897,25 @@ const routes = [];
 const get = (p, fn, opt) => routes.push({ method: 'GET', p, fn, opt: opt || {} });
 const post = (p, fn, opt) => routes.push({ method: 'POST', p, fn, opt: opt || {} });
 const del = (p, fn, opt) => routes.push({ method: 'DELETE', p, fn, opt: opt || {} });
+const postgresTenantRoutes = postgresAuthStage
+  ? require('./postgres-tenant-routes')({
+    get, post, del, json, fail, readBody, contextOf, tenantData: postgresTenantData,
+    controlPlane: postgresControlPlane, dbm, parseDOB, normalizePhone: lib.normPhone,
+    ipOf, today: lib.todayISO, identity: postgresIdentity, sendFile, sendHtml, doc, parseBackupPayload,
+    telegramBackup, importUsersPreview, importStudentPreview: importSiswaPreview,
+    importClassPreview: importKelasPreview, importCategoryPreview: importKategoriPreview,
+    importSubjectPreview: importMapelPreview, lib
+  })
+  : null;
+if (postgresAuthStage) {
+  require('./postgres-super-backup-routes')({
+    get, post, json, fail, readBody, guardSuper, contextOf,
+    controlPlane: postgresControlPlane, tenantData: postgresTenantData,
+    postgres, telegramBackup, sendFile, lib,
+    unzipEntries: require('./xlsx-read').unzipEntries, env: process.env,
+    ipOf
+  });
+}
 const assistantRate = new Map();
 const sqliteMigrationUpload = require('./scripts/sqlite-migration-upload').createMigrationUpload({
   token: process.env.MIGRATION_UPLOAD_TOKEN,
@@ -854,12 +1075,55 @@ dbm.setAppNamaGlobal(() => saas.branding().app_nama);
 
 require('./saas-routes')({
   get, post, del, json, fail, readBody, readRaw, guard, guardTenant, guardSuper, contextOf,
-  ipOf, lib, saas, dbm, path, fs, appBaseUrl, createSession, createSuperSession
+  ipOf, lib, saas, dbm, path, fs, appBaseUrl, createSession, createSuperSession,
+  postgresAuth, postgresAuthStage, postgresControlPlane,
+  createPostgresSuperSession, createPostgresTenantSession
 });
 require('./postgres-service')({ get, json, fail, guardSuper, postgres });
 
 /* ---------- publik ---------- */
-get('/api/public/config', (req, res, q) => {
+get('/api/public/config', async (req, res, q) => {
+  if (postgresAuthStage) {
+    if (String(q.global || '') !== '1') {
+      return fail(res, 503, 'Konfigurasi publik tenant belum dialihkan ke PostgreSQL.');
+    }
+    try {
+      const [platform, legal] = await Promise.all([
+        postgresControlPlane.branding(),
+        postgresControlPlane.legal()
+      ]);
+      return json(res, 200, {
+        ok: true,
+        platform: {
+          app_nama: platform.layanan_nama || platform.app_nama,
+          layanan_nama: platform.layanan_nama || platform.app_nama,
+          app_nama_default: platform.app_nama,
+          app_subtitle: platform.app_subtitle,
+          logo: platform.logo, favicon: platform.favicon, domain: platform.domain,
+          login_judul: platform.login_judul, login_subjudul: platform.login_subjudul,
+          login_deskripsi: platform.login_deskripsi, login_footer: platform.login_footer,
+          login_copyright: platform.login_copyright, login_logo: platform.login_logo,
+          version: platform.version,
+          recaptcha_site: platform.recaptcha_site, daftar_min_detik: platform.daftar_min_detik,
+          daftar_otp_aktif: platform.daftar_otp_aktif,
+          pendaftaran_aktif: platform.pendaftaran_aktif, trial_hari: platform.trial_hari,
+          tos_judul: legal.tos_judul, tos_isi: legal.tos_isi, legal_updated: legal.diperbarui,
+          maintenance: platform.maintenance, maintenance_pesan: platform.maintenance_pesan,
+          harga_bulanan: platform.harga_bulanan, harga_tahunan: platform.harga_tahunan
+        },
+        branding_version: platform.version,
+        app_nama: platform.app_nama, app_logo: platform.logo,
+        sekolah_nama: '', sekolah_alamat: '', sekolah_telp: '', sekolah_email: '', sekolah_website: '',
+        kepala_nama: '', kepala_nip: '', npsn: '', wakasek_nama: '', wakasek_nip: '',
+        wakasek_jabatan: '', logo: '', primary_color: '', gradient_bg: '',
+        portal_aktif: '1', portal_judul: '', portal_subtitle: '', sekolah_kode: '', portal_slug: '',
+        version: APP_VERSION
+      });
+    } catch (error) {
+      console.error('[postgres] konfigurasi publik platform gagal:', error);
+      return fail(res, 503, 'Konfigurasi platform PostgreSQL sementara tidak tersedia.');
+    }
+  }
   const platform = saas.branding();
   const c = contextOf(req);
   /* ?global=1 → halaman login publik: HANYA branding platform (tanpa data sekolah) */
@@ -1013,9 +1277,20 @@ post('/api/public/check', async (req, res) => {
 const loginHits = new Map();
 post('/api/login', async (req, res) => {
   const b = await readBody(req);
-  const platform = saas.branding();
-  if (platform.maintenance) {
-    return fail(res, 503, platform.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
+  if (postgresAuthStage) {
+    const maintenance = await postgresIdentity.setting('maintenance_aktif', '0');
+    const isMaintenance = ['1', 'true', 'on', 'ya', 'yes']
+      .includes(String(maintenance || '').trim().toLowerCase());
+    if (isMaintenance) {
+      return fail(res, 503, await postgresIdentity.setting(
+        'maintenance_pesan', 'Sistem sedang dalam pemeliharaan.'
+      ));
+    }
+  } else {
+    const platform = saas.branding();
+    if (platform.maintenance) {
+      return fail(res, 503, platform.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
+    }
   }
   const username = String(b.username || '').trim();
   const password = String(b.password || '');
@@ -1031,6 +1306,16 @@ post('/api/login', async (req, res) => {
         (/api/super/login) dan URL sendiri (/super-admin). */
   const sb = String(b.scope || b.mode || '').toLowerCase();
   if (sb === 'super') {
+    if (postgresAuthStage) {
+      const admin = await postgresAuth.authenticateAdmin(username, password, ipOf(req));
+      if (!admin) return fail(res, 401, 'Akun Super Admin tidak ditemukan atau kata sandi salah.');
+      loginHits.delete(key);
+      await createPostgresSuperSession(res, admin, req);
+      return json(res, 200, {
+        ok: true, scope: 'super',
+        user: { id: admin.id, nama: admin.nama, role: 'super_admin', role_label: 'Super Admin' }
+      });
+    }
     const admin = saas.adminByUsername(username) || saas.adminByEmail(username);
     if (admin && admin.aktif && lib.verifyPassword(password, admin.pass_hash)) {
       loginHits.delete(key);
@@ -1047,6 +1332,25 @@ post('/api/login', async (req, res) => {
   const kode = String(b.kode || b.sekolah || '').trim();
   if (!/^\d{4}$/.test(kode)) {
     return fail(res, 400, 'Kode sekolah wajib diisi (4 digit angka).');
+  }
+  if (postgresAuthStage) {
+    const result = await postgresAuth.authenticateTenant(kode, username, password, ipOf(req));
+    const tenant = result.tenant;
+    const user = result.user;
+    if (!tenant) return fail(res, 404, `Sekolah dengan kode "${kode}" tidak ditemukan.`);
+    if (!user) return fail(res, 401, 'Username atau kata sandi salah.');
+    await createPostgresSession(res, user, req, tenant);
+    if (tenant.status === 'ditangguhkan' || tenant.status === 'nonaktif') {
+      return json(res, 200, {
+        ok: true, scope: 'tenant', ditangguhkan: true,
+        user: { id: user.id, nama: user.nama, role: user.role },
+        pesan: 'Masa aktif layanan sekolah berakhir — akun dibatasi sampai perpanjangan dilakukan.'
+      });
+    }
+    return json(res, 200, {
+      ok: true, scope: 'tenant', sekolah: { kode: tenant.kode, nama: tenant.nama },
+      user: { id: user.id, nama: user.nama, role: user.role }
+    });
   }
   const tenant = saas.tenantByKode(kode);
   if (!tenant) return fail(res, 404, `Sekolah dengan kode "${kode}" tidak ditemukan.`);
@@ -1088,35 +1392,50 @@ post('/api/login', async (req, res) => {
 post('/api/session/touch', (req, res) => {
   const s = sessionFrom(req);
   if (!s) return fail(res, 401, 'Sesi berakhir. Silakan masuk kembali.');
-  refreshSessionCookie(res, s.sid);
-  json(res, 200, { ok: true, user: { id: s.user.id, nama: s.user.nama }, days: sessionDays() });
+  refreshSessionCookie(res, s);
+  json(res, 200, {
+    ok: true, user: { id: s.user.id, nama: s.user.nama },
+    days: postgresAuthStage ? 30 : sessionDays()
+  });
 });
-get('/api/session/info', (req, res) => {
+get('/api/session/info', async (req, res) => {
   const s = sessionFrom(req);
   if (!s) return json(res, 200, { ok: true, aktif: false });
-  const row = saas.sdb.prepare('SELECT * FROM saas_sesi WHERE sid=?').get(String(s.sid)) || {};
+  const row = postgresAuthStage
+    ? await postgresAuth.sessionGet(s.sid)
+    : saas.sdb.prepare('SELECT * FROM saas_sesi WHERE sid=?').get(String(s.sid));
   json(res, 200, {
-    ok: true, aktif: true, scope: s.scope, days: sessionDays(),
-    expires_at: row.expires_at || '', last_seen: row.last_seen || ''
+    ok: true, aktif: true, scope: s.scope, days: postgresAuthStage ? 30 : sessionDays(),
+    expires_at: row && row.expires_at || '', last_seen: row && row.last_seen || ''
   });
 });
 
-post('/api/logout', (req, res) => {
+post('/api/logout', async (req, res) => {
   const c = contextOf(req);
   if (c.scope === 'super') {
-    saas.logAudit(c.user ? c.user.nama : '-', 'LOGOUT', 'auth', 'Keluar panel Super Admin', ipOf(req));
-    destroySession(req, res, 'super');
+    if (postgresAuthStage) {
+      await postgresIdentity.recordAudit(c.user ? c.user.nama : '-', 'LOGOUT', 'auth',
+        'Keluar panel Super Admin', ipOf(req));
+    } else {
+      saas.logAudit(c.user ? c.user.nama : '-', 'LOGOUT', 'auth', 'Keluar panel Super Admin', ipOf(req));
+    }
+    await destroySession(req, res, 'super');
     return json(res, 200, { ok: true });
   }
   if (c.user && c.tenant) {
-    try { dbm.logAudit(c.user, 'LOGOUT', 'auth', 'Keluar dari aplikasi', ipOf(req)); } catch (e) { /* abaikan */ }
+    if (postgresAuthStage) {
+      await postgresIdentity.recordTenantAudit(c.tenant.id, c.user, 'LOGOUT', 'auth',
+        'Keluar dari aplikasi', ipOf(req));
+    } else {
+      try { dbm.logAudit(c.user, 'LOGOUT', 'auth', 'Keluar dari aplikasi', ipOf(req)); } catch (e) { /* abaikan */ }
+    }
   }
-  destroySession(req, res);
+  await destroySession(req, res);
   setCookie(res, COOKIE_TENANT, '', 0);
   json(res, 200, { ok: true });
 });
 
-get('/api/bootstrap', (req, res) => {
+get('/api/bootstrap', async (req, res) => {
   const ctx = contextOf(req);
   const s = sessionFrom(req);
   // perpanjang sesi & cookie setiap aplikasi dibuka (sliding, tetap login)
@@ -1124,16 +1443,95 @@ get('/api/bootstrap', (req, res) => {
 
   /* ---------- panel Super Admin: tidak memakai data sekolah ---------- */
   if (ctx.scope === 'super') {
+    const [platform, stats] = postgresAuthStage
+      ? await Promise.all([
+        postgresControlPlane.branding(),
+        postgresControlPlane.tenantStats()
+      ])
+      : [saas.branding(), saas.tenantStats()];
     return json(res, 200, {
-      ok: true, scope: 'super', maintenance: saas.branding().maintenance,
+      ok: true, scope: 'super', maintenance: platform.maintenance,
       user: {
         id: ctx.user.id, nama: ctx.user.nama, username: ctx.user.username, email: ctx.user.email || '',
         role: 'super_admin', role_label: 'Super Admin Platform'
       },
-      settings: { app_nama: saas.setting('app_nama'), app_subtitle: saas.setting('app_subtitle'), logo: saas.setting('logo') },
-      platform: saas.branding(), stats: saas.tenantStats(),
+      settings: { app_nama: platform.app_nama, app_subtitle: platform.app_subtitle, logo: platform.logo },
+      platform, stats,
       version: APP_VERSION
     });
+  }
+
+  if (postgresAuthStage) {
+    try {
+      const [platform, tenant, pengumuman, panduan, paket] = await Promise.all([
+        postgresControlPlane.branding(),
+        ctx.tenant ? postgresControlPlane.tenantPublicInfo(ctx.tenant.id) : null,
+        postgresControlPlane.pengumumanList({ aktifOnly: true }),
+        postgresControlPlane.panduanList('sekolah'),
+        postgresControlPlane.paketList({ aktifOnly: true })
+      ]);
+      const tenantData = ctx.tenant
+        ? await postgresTenantData.bootstrap(ctx.tenant.id, s && s.user)
+        : {
+          settings: { ...(dbm.SETTINGS_DEFAULT || {}) }, permissions: {},
+          bottom_nav: [], absensi_menu_visible: false, tahun: [],
+          filters: { taId: null, semester: '' }
+        };
+      const settings = tenantData.settings;
+      settings.app_nama_global = platform.app_nama;
+      if (platform.maintenance && ctx.scope !== 'super') {
+        return json(res, 200, {
+          ok: true, maintenance: true, maintenance_pesan: platform.maintenance_pesan,
+          platform: {
+            app_nama: platform.app_nama, app_subtitle: platform.app_subtitle,
+            logo: platform.logo, favicon: platform.favicon, version: APP_VERSION
+          },
+          settings: { app_nama: settings.app_nama, sekolah_nama: settings.sekolah_nama },
+          features: [], tahun: [], user: null
+        });
+      }
+      const publicTenant = tenant ? {
+        id: tenant.id, kode: tenant.kode, nama: tenant.nama, slug: tenant.slug,
+        jenjang: tenant.jenjang, paket: tenant.paket, paket_nama: tenant.paket_nama,
+        status: tenant.status, status_label: tenant.status_label, lifetime: tenant.lifetime,
+        trial_berakhir: tenant.trial_berakhir, aktif_sampai: tenant.aktif_sampai,
+        custom_domain: tenant.custom_domain || '', domain_status: tenant.domain_status || '',
+        created_at: tenant.created_at, expired: tenant.expired, telp: tenant.telp || '',
+        email_admin: tenant.email_admin || '', alamat: tenant.alamat || '',
+        kontak_nama: tenant.kontak_nama || '', kepala: tenant.kepala || '',
+        portal_aktif: Number(tenant.portal_aktif) === 1, fitur: tenant.fitur,
+        portal_slug: tenant.portal_slug || '', portal_path: tenant.portal_path || '',
+        portal_url: tenant.portal_path ? appBaseUrl(req) + tenant.portal_path : ''
+      } : null;
+      return json(res, 200, {
+        ok: true,
+        platform: {
+          app_nama: platform.app_nama, app_subtitle: platform.app_subtitle,
+          logo: platform.logo, favicon: platform.favicon, version: APP_VERSION
+        },
+        user: s ? {
+          id: s.user.id, nama: s.user.nama, role: s.user.role, jabatan: s.user.jabatan,
+          roles: dbm.userRoleList(s.user), role_label: dbm.roleLabelOf(s.user),
+          nip: s.user.nip, username: s.user.username, phone: s.user.phone || '',
+          foto: s.user.foto || ''
+        } : null,
+        settings,
+        bottom_nav: tenantData.bottom_nav,
+        absensi_menu_visible: tenantData.absensi_menu_visible,
+        tindak_lanjut_jenis: dbm.TL_JENIS,
+        tindak_lanjut_status: dbm.TL_STATUS,
+        features: dbm.FEATURES, actions: dbm.ACTIONS, action_labels: dbm.ACTION_LABEL,
+        roles: dbm.ROLES.map(role => ({ key: role, label: dbm.ROLE_LABEL[role] })),
+        perms: tenantData.permissions,
+        tahun: tenantData.tahun, semester: dbm.SEMESTER, filters: tenantData.filters,
+        scope: 'tenant', tenant: publicTenant, fitur_paket: tenant ? tenant.fitur : null,
+        pengumuman, panduan: panduan.filter(row => Number(row.aktif) === 1),
+        panduan_super: [], paket_list: paket, version: APP_VERSION
+      });
+    } catch (error) {
+      console.error('[postgres-bootstrap] failed:', error.code || error.message);
+      return fail(res, 503, 'Bootstrap sekolah PostgreSQL sementara tidak tersedia.');
+    }
   }
 
   const settings = dbm.allSettings();
@@ -1668,8 +2066,7 @@ post('/api/siswa/import/commit', async (req, res) => {
 
 /* ---------- kelas ---------- */
 /** normalisasi label tingkat dari input bebas ke daftar tingkat aktif */
-function normalisasiTingkat(raw, nama) {
-  const levels = dbm.tingkatList();
+function normalisasiTingkat(raw, nama, levels = dbm.tingkatList()) {
   const v = String(raw || '').trim();
   if (v) {
     const hit = levels.find(x => String(x).toLowerCase() === v.toLowerCase());
@@ -2610,7 +3007,7 @@ post('/api/backup/restore', async (req, res) => {
     const r = dbm.restoreAll(payload, user);
     // sesi lama dibersihkan agar memakai akun hasil restore
     try { db.prepare('DELETE FROM sesi').run(); } catch (e) { }
-    destroySession(req, res);
+    await destroySession(req, res);
     json(res, 200, { ok: true, total: r.total, snapshot: r.snapshot ? 'tersimpan' : '-', pesan: `Database dipulihkan (${r.total} baris). Silakan masuk kembali.` });
   } catch (e) { fail(res, 400, e.message); }
 });
@@ -3756,9 +4153,16 @@ post('/api/wa/uji', async (req, res) => {
 /* ---------- upload bukti foto (proxy media platform) ---------- */
 /** unggah satu buffer ke penyimpanan media platform (dipakai /api/upload &
     modul akademik untuk bukti foto absensi). Mengembalikan {ok,url,id,via,error} */
-async function uploadBuffer({ buf, filename, mime, jenis, refTabel, refId, user }) {
+async function uploadBuffer({ buf, filename, mime, jenis, refTabel, refId, user, tenantId }) {
   const name = String(filename || 'berkas.jpg').replace(/[^\w.\-]/g, '_');
-  const maxKb = Math.max(64, Number(dbm.getSetting('upload_max_kb', 2048)) || 2048);
+  const postgresTenantId = postgresAuthStage && Number(tenantId) > 0 ? Number(tenantId) : 0;
+  const tenantSettings = postgresTenantId ? await postgresTenantData.settings(postgresTenantId) : null;
+  const maxKb = Math.max(64, Number(
+    tenantSettings ? tenantSettings.upload_max_kb : dbm.getSetting('upload_max_kb', 2048)
+  ) || 2048);
+  const persist = row => postgresTenantId
+    ? postgresTenantData.addUpload(postgresTenantId, user, row)
+    : Promise.resolve(dbm.uploadAdd(row));
   if (buf.length > maxKb * 1024) {
     return { ok: false, error: `Ukuran berkas melebihi batas ${(maxKb / 1024).toFixed(maxKb % 1024 ? 1 : 0)} MB. Kompres dulu atau ubah batas di menu Pengaturan → Unggahan.` };
   }
@@ -3777,7 +4181,7 @@ async function uploadBuffer({ buf, filename, mime, jenis, refTabel, refId, user 
       });
       const out = await r.json().catch(() => ({}));
       if (out && out.url) {
-        const id = dbm.uploadAdd({
+        const id = await persist({
           filename: name, url: out.url, mime: mimeFinal, ukuran: buf.length, jenis: jns,
           ref_tabel: refTabelSafe, ref_id: refIdSafe, oleh: user ? user.id : null, oleh_nama: user ? user.nama : ''
         });
@@ -3793,7 +4197,7 @@ async function uploadBuffer({ buf, filename, mime, jenis, refTabel, refId, user 
     return { ok: false, error: 'Mode lokal: ukuran foto maksimal 600 KB. Unggah akan penuh aktif setelah aplikasi dipublikasikan.' };
   }
   const dataUrl = `data:${mimeFinal};base64,${buf.toString('base64')}`;
-  const id = dbm.uploadAdd({
+  const id = await persist({
     filename: name, url: dataUrl, mime: mimeFinal, ukuran: buf.length, jenis: jns,
     ref_tabel: refTabelSafe, ref_id: refIdSafe, oleh: user ? user.id : null, oleh_nama: user ? user.nama : ''
   });
@@ -3803,6 +4207,10 @@ async function uploadBuffer({ buf, filename, mime, jenis, refTabel, refId, user 
 post('/api/upload', async (req, res) => {
   const sesi = sessionFrom(req);
   if (!sesi) return fail(res, 401, 'Sesi berakhir. Silakan masuk kembali.');
+  const context = postgresAuthStage ? contextOf(req) : null;
+  if (postgresAuthStage && (!context || context.scope !== 'tenant' || !context.tenant)) {
+    return fail(res, 403, 'Unggahan hanya tersedia pada sesi sekolah.');
+  }
   const user = sesi.user;
   const b = await readBody(req);
   const filename = String(b.filename || 'bukti.jpg').replace(/[^\w.\-]/g, '_');
@@ -3812,7 +4220,8 @@ post('/api/upload', async (req, res) => {
   const out = await uploadBuffer({
     buf, filename, jenis,
     refTabel: b.ref_tabel ? String(b.ref_tabel).slice(0, 40) : null,
-    refId: b.ref_id ? Number(b.ref_id) : null, user
+    refId: b.ref_id ? Number(b.ref_id) : null, user,
+    tenantId: context && context.tenant.id
   });
   if (!out.ok) return fail(res, 400, out.error);
   json(res, 200, { ok: true, url: out.url, via: out.via, id: out.id });
@@ -3843,6 +4252,87 @@ const tenantKodeOf = (req) => {
   const c = contextOf(req);
   return (c.tenant && c.tenant.kode) || '0000';
 };
+let postgresRekapData = null;
+let postgresAttendanceData = null;
+if (postgresAuthStage) {
+  const postgresScheduleData = require('./postgres-schedule-data').createPostgresScheduleData(
+    postgres, postgresIdentity, dbm, postgresTenantData, { now: dbm.now }
+  );
+  require('./postgres-schedule-routes')({
+    get, post, del, json, fail, readBody, contextOf,
+    controlPlane: postgresControlPlane, tenantData: postgresTenantData,
+    scheduleData: postgresScheduleData, dbm, lib,
+    ipOf, today: lib.todayISO, appBaseUrl, sendFile, postgres
+  });
+
+  const postgresBkData = require('./postgres-bk-data').createPostgresBkData(
+    postgres, postgresIdentity, dbm, {
+      now: dbm.now, today: lib.todayISO,
+      uploadBuffer: data => uploadBuffer({
+        ...data, tenantId: Number(data.tenantId) || Number(data.tenant && data.tenant.id) || 0
+      })
+    }
+  );
+  require('./postgres-bk-routes')({
+    get, post, del, json, fail, readBody, contextOf,
+    bkData: postgresBkData, controlPlane: postgresControlPlane,
+    dbm, identity: postgresIdentity, ipOf, lib, sendFile,
+    appBaseUrl, postgres
+  });
+
+  const authorizePostgresTenant = async (req, res, requirements) => {
+    const context = contextOf(req);
+    if (!context || !context.user) {
+      fail(res, 401, 'Sesi sekolah berakhir. Silakan masuk kembali.');
+      return null;
+    }
+    if (context.scope !== 'tenant' || !context.tenant) {
+      fail(res, 400, 'Endpoint ini hanya tersedia pada panel sekolah.');
+      return null;
+    }
+    const systemSettings = await postgresControlPlane.settings();
+    if (String(systemSettings.maintenance_aktif || '0') === '1') {
+      fail(res, 503, systemSettings.maintenance_pesan || 'Sistem sedang dalam pemeliharaan.');
+      return null;
+    }
+    if (!tenantAktif(context.tenant)) {
+      fail(res, 402, 'Masa aktif layanan sekolah sudah berakhir (akun ditangguhkan). Silakan perpanjang melalui menu Info & Layanan.');
+      return null;
+    }
+    const roles = dbm.userRoleList(context.user);
+    for (const requirement of requirements || []) {
+      if (await postgresControlPlane.tenantFeatureAllowed(context.tenant.id, requirement.feature)
+        && await postgresControlPlane.tenantCan(context.tenant.id, roles, requirement.feature, requirement.action)) {
+        return { ...context, roles };
+      }
+    }
+    fail(res, 403, 'Anda tidak memiliki izin untuk mengakses fitur ini.');
+    return null;
+  };
+  const auditPostgresTenant = (tenantId, user, action, module, detail, ip) =>
+    postgresIdentity.recordTenantAudit(tenantId, user, action, module, detail, ip || '');
+  postgresRekapData = require('./postgres-rekap-data').createPostgresRekapData(
+    postgres, { now: dbm.now, today: lib.todayISO }
+  );
+  require('./postgres-rekap-routes')({
+    get, post, json, fail, readBody, ipOf, postgres,
+    rekapData: postgresRekapData, authorized: authorizePostgresTenant,
+    auditTenant: auditPostgresTenant, today: lib.todayISO, now: dbm.now,
+    verifyPassword: lib.verifyPassword, lib, dbm, doc, printdoc: require('./printdoc')
+  });
+  postgresAttendanceData = require('./postgres-attendance-data').createPostgresAttendanceData(
+    postgres, { now: () => new Date(), today: lib.todayISO, timeZone: 'Asia/Jakarta' }
+  );
+  require('./postgres-attendance-routes')({
+    get, post, json, fail, readBody, ipOf, postgres,
+    attendanceData: postgresAttendanceData, authorized: authorizePostgresTenant,
+    auditTenant: auditPostgresTenant, today: lib.todayISO, now: () => new Date(),
+    appBaseUrl,
+    uploadBuffer: data => uploadBuffer({
+      ...data, tenantId: Number(data.tenantId) || Number(data.tenant && data.tenant.id) || 0
+    })
+  });
+}
 const akademik = require('./akademik')({
   get, post, del, json, fail, guard, readBody, ipOf, uploadBuffer,
   appBaseUrl, sessionFrom, numOr, tenantKode: tenantKodeOf
@@ -4061,6 +4551,81 @@ const server = http.createServer(async (req, res) => {
      database sekolah lewat `route.opt.saas`. */
   try {
     const hit0 = matchRoute(method, pathname);
+    if (    postgresAuthStage && hit0 && pathname.startsWith('/api/')) {
+      await postgresContext.load(req);
+    const markedPostgresRoute = Boolean(
+      hit0.route.opt && hit0.route.opt.postgresTenant === true
+    );
+    const isPostgresPublicPath = pathname.startsWith('/api/public/')
+      && markedPostgresRoute;
+    if (isPostgresPublicPath) {
+      const tokenMatch = /^\/api\/public\/(?:presensi|jadwal|aduan|asesmen)\/([^/]+)/.exec(pathname);
+      const token = tokenMatch ? tokenMatch[1] : '';
+      const code = token.split('.')[0];
+      req.__postgresPublicTenant = /^\d{4}$/.test(code)
+        ? await postgresIdentity.tenantByKode(code) : null;
+    }
+    const readOnlyControlPlane = method === 'GET'
+      && (
+        ['/api/bootstrap', '/api/super/dashboard', '/api/super/sekolah'].includes(pathname)
+        || /^\/api\/super\/sekolah\/\d+$/.test(pathname)
+        || /^\/api\/super\/sekolah\/\d+\/password-acak$/.test(pathname)
+        || pathname === '/api/super/sekolah/simpan'
+        || pathname === '/api/super/tiket'
+        || /^\/api\/super\/tiket\/\d+$/.test(pathname)
+        || ['/api/super/pengumuman', '/api/super/panduan', '/api/super/audit',
+          '/api/super/menu-default'].includes(pathname)
+        || ['/api/super/paket', '/api/super/legal', '/api/super/branding',
+          '/api/super/pembayaran', '/api/super/qris'].includes(pathname)
+      )
+      && req.__ctx && req.__ctx.scope === 'super';
+    const writeTenantControlPlane = method === 'POST'
+      && POSTGRES_AUTH_STAGE_ALLOWED.has(pathname)
+      && req.__ctx && req.__ctx.scope === 'super';
+    const protectedControlPlaneRoute = (pathname === '/api/bootstrap'
+        && req.__ctx && req.__ctx.scope === 'super')
+      || pathname === '/api/super/dashboard'
+      || pathname === '/api/super/sekolah'
+      || /^\/api\/super\/sekolah\/\d+$/.test(pathname)
+      || /^\/api\/super\/sekolah\/\d+\/password-acak$/.test(pathname)
+      || /^\/api\/super\/sekolah\/(simpan|status|lifetime|fitur|password|hapus)$/.test(pathname)
+      || pathname === '/api/super/sekolah/hapus-permanen'
+      || ['/api/super/sekolah/perpanjang', '/api/super/sekolah/domain',
+        '/api/super/sekolah/domain/cek'].includes(pathname)
+      || pathname === '/api/super/tiket'
+      || /^\/api\/super\/tiket\/\d+$/.test(pathname)
+      || ['/api/super/pengumuman', '/api/super/panduan', '/api/super/audit',
+        '/api/super/menu-default',
+        '/api/super/paket', '/api/super/paket/hapus', '/api/super/paket/toggle',
+      '/api/super/legal', '/api/super/branding', '/api/super/pembayaran',
+      '/api/super/pembayaran/verifikasi', '/api/super/tagihan/buat',
+      '/api/super/qris', '/api/super/cron'].includes(pathname);
+    const postgresTenantRoute = POSTGRES_TENANT_ALLOWED.has(pathname)
+      || (markedPostgresRoute && (
+        (req.__ctx && req.__ctx.scope === 'tenant')
+        || (isPostgresPublicPath && Boolean(req.__postgresPublicTenant))
+      ))
+      || (method === 'GET' && /^\/api\/siswa\/\d+$/.test(pathname))
+      || (method === 'GET' && /^\/api\/surat\/\d+$/.test(pathname))
+      || (method === 'DELETE' && /^\/api\/siswa\/\d+$/.test(pathname))
+      || (method === 'GET' && /^\/api\/tahun\/\d+\/dampak$/.test(pathname))
+      || (method === 'DELETE' && (
+        /^\/api\/tindak-lanjut\/\d+$/.test(pathname)
+        || /^\/api\/kejadian\/\d+$/.test(pathname)
+        || /^\/api\/users\/\d+$/.test(pathname)
+        || /^\/api\/kategori\/\d+$/.test(pathname)
+        || /^\/api\/kelas\/\d+$/.test(pathname)
+        || /^\/api\/mapel\/\d+$/.test(pathname)
+      ));
+    if ((!POSTGRES_AUTH_STAGE_ALLOWED.has(pathname) && !readOnlyControlPlane && !postgresTenantRoute) || (
+      protectedControlPlaneRoute
+      && !readOnlyControlPlane && !writeTenantControlPlane
+    )) {
+        return fail(res, 503,
+          'Jalur PostgreSQL autentikasi sedang diuji. Endpoint control plane dan operasional belum dialihkan.');
+      }
+      return await handle();
+    }
     if (hit0 && hit0.route.opt && hit0.route.opt.saas) return await handle();  // panel platform
 
     /* ---------- PORTAL PUBLIK SISWA: /<slug-sekolah>/portal-siswa ----------
@@ -4153,10 +4718,12 @@ setInterval(() => { try { dbm.trashPurge(); } catch (e) { /* abaikan */ } }, 6 *
    SCHEDULER AKADEMIK (berjalan untuk SETIAP sekolah/tenant)
    · rekap absensi guru dikirim otomatis ke WhatsApp Kepala Sekolah &
      Wakasek Kurikulum sekali sehari setelah jam yang diatur;
+   · jalur PostgreSQL menjalankan ALFA otomatis dan rekap WA Wali Kelas;
    · bukti foto absensi yang melewati masa simpan (default 90 hari)
      dibersihkan berkala.
    ===================================================================== */
 function tenantAktifList() {
+  if (postgresAuthStage) return [];
   /* hanya sekolah yang berkas databasenya benar-benar ada — mencegah pembuatan
      berkas SQLite baru untuk tenant yang sudah dihapus. */
   try {
@@ -4167,6 +4734,27 @@ function tenantAktifList() {
   } catch (e) { return []; }
 }
 async function jalankanRekapWaSemua() {
+  if (postgresAuthStage) {
+    const tenants = await postgresControlPlane.tenantList();
+    for (const tenant of tenants) {
+      if (!tenantAktif(tenant)) continue;
+      const tenantId = Number(tenant.id) || 0;
+      if (!tenantId) continue;
+      try {
+        await postgres.withSchema(postgres.schemaForTenantId(tenantId), () =>
+          postgresAttendanceData.autoAlpha(lib.todayISO())
+        );
+      } catch (error) {
+        console.error(`[absensi-alpha:${tenant.kode || tenantId}] gagal memeriksa jadwal:`, error.message);
+      }
+      try {
+        await postgresRekapData.checkWaClass(tenantId);
+      } catch (error) {
+        console.error(`[rekap-wa:${tenant.kode || tenantId}] gagal memeriksa jadwal:`, error.message);
+      }
+    }
+    return;
+  }
   for (const t of tenantAktifList()) {
     try { await dbm.useTenant(saas.absDb(t), () => akademik.checkWaRekap()); }
     catch (e) { /* satu sekolah gagal tidak menghentikan yang lain */ }
@@ -4229,6 +4817,18 @@ async function checkSchoolTelegramBackup(t) {
   });
 }
 async function jalankanBackupTelegramSemua() {
+  if (postgresAuthStage) {
+    const tenants = await postgresControlPlane.tenantList();
+    for (const tenant of tenants) {
+      if (!tenant || tenant.status === 'nonaktif') continue;
+      try {
+        await postgresTenantRoutes.runScheduledBackup(tenant);
+      } catch (error) {
+        console.error(`[backup-telegram:${tenant.kode || tenant.id}] gagal memeriksa jadwal:`, error.message);
+      }
+    }
+    return;
+  }
   for (const t of tenantAktifList()) {
     try { await checkSchoolTelegramBackup(t); }
     catch (e) { console.error(`[backup-telegram:${t.kode || t.id}] gagal memeriksa jadwal:`, e.message); }

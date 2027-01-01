@@ -2,7 +2,11 @@
 /* ============ Pembaca XLSX / CSV (tanpa dependency) ============ */
 const zlib = require('zlib');
 
-function unzipEntries(buf) {
+function unzipEntries(buf, limits = {}) {
+  if (!Buffer.isBuffer(buf)) throw new TypeError('Konten ZIP harus berupa Buffer.');
+  const maxEntries = Number(limits.maxEntries) || 10000;
+  const maxEntryBytes = Number(limits.maxEntryBytes) || 128 * 1024 * 1024;
+  const maxTotalBytes = Number(limits.maxTotalBytes) || 256 * 1024 * 1024;
   let eocd = -1;
   const min = Math.max(0, buf.length - 66000);
   for (let i = buf.length - 22; i >= min; i--) {
@@ -10,25 +14,47 @@ function unzipEntries(buf) {
   }
   if (eocd < 0) throw new Error('Berkas bukan file XLSX (ZIP) yang valid.');
   const count = buf.readUInt16LE(eocd + 10);
+  if (count > maxEntries) throw new Error('Arsip ZIP berisi terlalu banyak berkas.');
   const cdOffset = buf.readUInt32LE(eocd + 16);
   let p = cdOffset;
+  let totalBytes = 0;
   const out = {};
   for (let i = 0; i < count; i++) {
-    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) break;
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
+      throw new Error('Direktori arsip ZIP rusak atau terpotong.');
+    }
     const method = buf.readUInt16LE(p + 10);
     const compSize = buf.readUInt32LE(p + 20);
+    const expandedSize = buf.readUInt32LE(p + 24);
     const nameLen = buf.readUInt16LE(p + 28);
     const extraLen = buf.readUInt16LE(p + 30);
     const commentLen = buf.readUInt16LE(p + 32);
     const localOff = buf.readUInt32LE(p + 42);
     const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
-    if (localOff + 30 <= buf.length) {
-      const lnameLen = buf.readUInt16LE(localOff + 26);
-      const lextraLen = buf.readUInt16LE(localOff + 28);
-      const dataStart = localOff + 30 + lnameLen + lextraLen;
-      const raw = buf.slice(dataStart, dataStart + compSize);
-      try { out[name] = method === 0 ? raw : zlib.inflateRawSync(raw); } catch (e) { out[name] = Buffer.alloc(0); }
+    if (!name || expandedSize > maxEntryBytes || totalBytes + expandedSize > maxTotalBytes) {
+      throw new Error('Ukuran arsip ZIP melewati batas aman.');
     }
+    if (method !== 0 && method !== 8) throw new Error('Metode kompresi ZIP tidak didukung.');
+    if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) {
+      throw new Error('Header berkas di dalam ZIP rusak.');
+    }
+    const lnameLen = buf.readUInt16LE(localOff + 26);
+    const lextraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lnameLen + lextraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buf.length) throw new Error('Isi berkas di dalam ZIP terpotong.');
+    const raw = buf.subarray(dataStart, dataEnd);
+    let expanded;
+    try {
+      expanded = method === 0
+        ? raw
+        : zlib.inflateRawSync(raw, { maxOutputLength: maxEntryBytes });
+    } catch (error) {
+      throw new Error('Isi arsip ZIP rusak atau melebihi batas aman.');
+    }
+    if (expanded.length !== expandedSize) throw new Error('Ukuran berkas ZIP tidak sesuai dengan direktorinya.');
+    totalBytes += expanded.length;
+    out[name] = expanded;
     p += 46 + nameLen + extraLen + commentLen;
   }
   return out;
