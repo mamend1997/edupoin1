@@ -195,6 +195,7 @@ konfigurasi branding login publik,
 tiket, pengumuman/maintenance, panduan, dan audit lewat PostgreSQL.
 Fitur Login as Tenant juga mencari akun admin aktif pada schema PostgreSQL tenant,
 membuat sesi tenant PostgreSQL, dan mencatat audit platform.
+Polling pengumuman tenant melalui `GET /api/notifikasi` juga membaca control plane PostgreSQL.
 Pendaftaran mandiri beserta verifikasi OTP kini memakai pengaturan PostgreSQL, gateway WhatsApp
 PostgreSQL, provisioning tenant, dan sesi login otomatis; token OTP serta penghitung anti-spam masih
 disimpan dalam memori proses seperti perilaku sebelumnya.

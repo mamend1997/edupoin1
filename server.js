@@ -1618,11 +1618,17 @@ get('/api/bootstrap', async (req, res) => {
   });
 });
 
-get('/api/notifikasi', (req, res) => {
-  const session = sessionFrom(req);
-  if (!session || session.scope !== 'tenant') return fail(res, 401, 'Sesi sekolah berakhir. Silakan masuk kembali.');
-  json(res, 200, { ok: true, rows: saas.pengumumanList({ aktifOnly: true }) });
-});
+if (postgresAuthStage) {
+  require('./postgres-notification-routes')({
+    get, json, fail, contextOf, controlPlane: postgresControlPlane
+  });
+} else {
+  get('/api/notifikasi', (req, res) => {
+    const session = sessionFrom(req);
+    if (!session || session.scope !== 'tenant') return fail(res, 401, 'Sesi sekolah berakhir. Silakan masuk kembali.');
+    json(res, 200, { ok: true, rows: saas.pengumumanList({ aktifOnly: true }) });
+  });
+}
 
 /** info sekolah yang aman dikirim ke klien (tanpa kolom internal) */
 function tenantPublicInfo(t, req) {
