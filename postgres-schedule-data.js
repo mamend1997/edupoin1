@@ -757,9 +757,172 @@ function createPostgresScheduleData(postgres, identity, dbm, tenantData, options
     return { ok: true, token, aktif: active };
   }
 
+  async function teacherTargets(tenantId, requestedYear, requestedMonth) {
+    const [year, settings, matrix] = await Promise.all([
+      tenantData.resolveYear(tenantId, requestedYear),
+      tenantData.settings(tenantId),
+      tenantData.scheduleMatrix(tenantId, requestedYear)
+    ]);
+    if (!year || !year.selected) throw bad('Tahun pelajaran belum tersedia.');
+    const monthMatch = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(clean(requestedMonth));
+    const month = monthMatch ? clean(requestedMonth)
+      : typeof dbm.today === 'function' ? String(dbm.today()).slice(0, 7) : now().slice(0, 7);
+    const [targetResult, usersResult, calendarResult, scheduleConfig] = await Promise.all([
+      inTenant(tenantId, () => postgres.query('SELECT * FROM guru_jam_target')),
+      inTenant(tenantId, () => postgres.query(
+        `SELECT id,nama,nip,username,jabatan,role,roles,aktif FROM users
+         WHERE aktif=1 ORDER BY nama`
+      )),
+      inTenant(tenantId, () => postgres.query(
+        `SELECT tanggal FROM kalender_akademik
+         WHERE ta_id=$1 AND nonaktif=1 AND tanggal >= $2 AND tanggal <= $3`,
+        [
+          Number(year.selected.id),
+          `${month}-01`,
+          `${month}-${String(new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate()).padStart(2, '0')}`
+        ]
+      )),
+      tenantData.scheduleSettings(tenantId)
+    ]);
+    const [yearNumber, monthNumber] = month.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(yearNumber, monthNumber, 0)).getUTCDate();
+    const closedDates = new Set(calendarResult.rows.map(row => String(row.tanggal)));
+    const activeDays = [...new Set((scheduleConfig.config.hari || []).map(Number))];
+    let effectiveDays = 0, closedWorkingDays = 0;
+    for (let day = 1; day <= lastDay; day++) {
+      const date = new Date(Date.UTC(yearNumber, monthNumber - 1, day));
+      const dateText = `${month}-${String(day).padStart(2, '0')}`;
+      if (!activeDays.includes(date.getUTCDay())) continue;
+      if (closedDates.has(dateText)) closedWorkingDays++;
+      else effectiveDays++;
+    }
+    const effectiveWeeks = Math.round((effectiveDays / Math.max(1, activeDays.length)) * 10) / 10;
+    const targets = new Map(targetResult.rows.map(row => [Number(row.guru_id), row]));
+    const weeklyLoad = new Map();
+    const subjects = new Map();
+    for (const slot of matrix.rows || []) {
+      const teacherId = Number(slot.guru_id) || 0;
+      if (!teacherId) continue;
+      weeklyLoad.set(teacherId, (weeklyLoad.get(teacherId) || 0) + 1);
+      const names = subjects.get(teacherId) || new Set();
+      if (slot.mapel_nama) names.add(slot.mapel_nama);
+      subjects.set(teacherId, names);
+    }
+    const rows = usersResult.rows.map(user => {
+      const teacherId = Number(user.id);
+      const target = targets.get(teacherId) || {};
+      const jamMinggu = weeklyLoad.get(teacherId) || 0;
+      const targetMinggu = Number(target.target_minggu) || 0;
+      const targetBulan = Number(target.target_bulan) || 0;
+      const selisih = targetMinggu > 0 ? jamMinggu - targetMinggu : 0;
+      return {
+        guru_id: teacherId, nama: user.nama, nip: user.nip || '', jabatan: user.jabatan || '',
+        role_label: typeof dbm.roleLabelOf === 'function' ? dbm.roleLabelOf(user) : user.role || '',
+        mapel: [...(subjects.get(teacherId) || [])],
+        jam_minggu: jamMinggu,
+        jam_bulan: Math.round(jamMinggu * effectiveWeeks * 10) / 10,
+        target_minggu: targetMinggu, target_bulan: targetBulan, selisih,
+        catatan: target.catatan || '',
+        status: !targetMinggu ? 'belum' : selisih === 0 ? 'pas' : selisih < 0 ? 'kurang' : 'lebih',
+        punya_target: targetMinggu > 0
+      };
+    }).sort((a, b) => (Number(b.punya_target) - Number(a.punya_target))
+      || (b.jam_minggu - a.jam_minggu) || String(a.nama).localeCompare(String(b.nama)));
+    const ringkas = {
+      guru: rows.length,
+      ada_target: rows.filter(row => row.punya_target).length,
+      kurang: rows.filter(row => row.status === 'kurang').length,
+      lebih: rows.filter(row => row.status === 'lebih').length,
+      pas: rows.filter(row => row.status === 'pas').length,
+      belum: rows.filter(row => row.status === 'belum').length,
+      total_jam: [...weeklyLoad.values()].reduce((total, value) => total + value, 0),
+      bulan: month, hari_efektif: effectiveDays, pekan_efektif: effectiveWeeks
+    };
+    const targetDefault = {
+      aktif: String(settings.target_jam_aktif === undefined ? '1' : settings.target_jam_aktif) !== '0',
+      minggu: Math.max(1, Math.min(80, Number(settings.target_jam_minggu) || 40))
+    };
+    const startMonth = String(year.selected.tanggal_mulai || '').slice(0, 7)
+      || `${new Date().getFullYear()}-07`;
+    const [startYear, startMonthNumber] = startMonth.split('-').map(Number);
+    const bulanList = [];
+    let listYear = startYear, listMonth = startMonthNumber;
+    for (let index = 0; index < 12; index++) {
+      bulanList.push(`${listYear}-${String(listMonth).padStart(2, '0')}`);
+      if (++listMonth > 12) { listMonth = 1; listYear++; }
+    }
+    return {
+      ta: Number(year.selected.id), rows,
+      ringkas, bulan: month,
+      efektif: { bulan: month, hari: effectiveDays, libur: closedWorkingDays, pekan: effectiveWeeks },
+      target_default: targetDefault,
+      guru: usersResult.rows.map(user => ({
+        id: Number(user.id), nama: user.nama, nip: user.nip || '',
+        username: user.username, role: user.role,
+        roles: typeof dbm.userRoleList === 'function' ? dbm.userRoleList(user) : [],
+        label: `${typeof dbm.roleLabelOf === 'function' ? dbm.roleLabelOf(user) : user.role || ''}`
+          + (user.jabatan ? ` · ${user.jabatan}` : '')
+      })),
+      bulan_list: bulanList
+    };
+  }
+
+  async function saveTeacherTargets(tenantId, user, source, ip = '') {
+    const items = Array.isArray(source && source.items) ? source.items
+      : source && source.guru_id ? [source] : [];
+    if (!items.length) throw bad('Tidak ada data guru yang dikirim.');
+    const normalized = [];
+    for (const item of items) {
+      const teacherId = int(item && item.guru_id);
+      if (!teacherId) throw bad('Ada baris tanpa guru terpilih.');
+      const weekly = item.target_minggu === undefined || item.target_minggu === ''
+        ? 0 : Number(item.target_minggu);
+      const monthly = item.target_bulan === undefined || item.target_bulan === ''
+        ? 0 : Number(item.target_bulan);
+      if (!Number.isFinite(weekly) || weekly < 0 || weekly > 80) {
+        throw bad('Target jam per minggu harus antara 0 dan 80 jam.');
+      }
+      if (!Number.isFinite(monthly) || monthly < 0 || monthly > 400) {
+        throw bad('Target jam per bulan harus antara 0 dan 400 jam.');
+      }
+      normalized.push({
+        guru_id: teacherId, target_minggu: Math.round(weekly), target_bulan: Math.round(monthly),
+        catatan: clean(item.catatan).slice(0, 240)
+      });
+    }
+    const ids = [...new Set(normalized.map(item => item.guru_id))];
+    const saved = await inTenant(tenantId, () => postgres.transaction(async () => {
+      const teachers = await postgres.query(
+        'SELECT id FROM users WHERE aktif=1 AND id=ANY($1::bigint[])',
+        [ids]
+      );
+      const activeIds = new Set(teachers.rows.map(row => Number(row.id)));
+      if (ids.some(id => !activeIds.has(id))) throw bad('Ada guru yang tidak ditemukan atau tidak aktif.');
+      for (const item of normalized) {
+        await postgres.query(
+          `INSERT INTO guru_jam_target
+             (guru_id,target_minggu,target_bulan,catatan,oleh,oleh_nama,created_at,updated_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$7)
+           ON CONFLICT(guru_id) DO UPDATE SET
+             target_minggu=EXCLUDED.target_minggu,target_bulan=EXCLUDED.target_bulan,
+             catatan=EXCLUDED.catatan,oleh=EXCLUDED.oleh,oleh_nama=EXCLUDED.oleh_nama,
+             updated_at=EXCLUDED.updated_at`,
+          [
+            item.guru_id, item.target_minggu, item.target_bulan, item.catatan,
+            user && user.id || null, user && user.nama || '', now()
+          ]
+        );
+      }
+      return normalized.length;
+    }));
+    await audit(tenantId, user, 'UBAH',
+      `Pemetaan target jam mengajar guru: ${saved} baris diperbarui`, ip);
+    return { ok: true, jumlah: saved };
+  }
+
   return Object.freeze({
     saveSlot, moveSlot, duplicateSlot, deleteSlot, deleteSlots, saveRoom, deleteRoom, importPreview, importCommit,
-    analyzeImport, publicSettings, savePublic, scheduleContext
+    analyzeImport, publicSettings, savePublic, scheduleContext, teacherTargets, saveTeacherTargets
   });
 }
 

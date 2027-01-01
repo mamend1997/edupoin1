@@ -68,6 +68,34 @@ module.exports = function mountPostgresScheduleRoutes(api) {
     return Number(value) || 0;
   }
 
+  get('/api/jadwal/guru-target', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'jadwal', action: 'view' }]);
+    if (!context) return;
+    try {
+      return json(res, 200, {
+        ok: true,
+        ...await scheduleData.teacherTargets(context.tenant.id, query.ta, query.bulan)
+      });
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  post('/api/jadwal/guru-target', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'jadwal', action: 'write' }]);
+    if (!context) return;
+    try {
+      const body = await readBody(req);
+      const result = await scheduleData.saveTeacherTargets(
+        context.tenant.id, context.user, body, ipOf(req)
+      );
+      const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(clean(body.bulan)) ? body.bulan : undefined;
+      return json(res, 200, {
+        ...result,
+        ...await scheduleData.teacherTargets(context.tenant.id, body.ta, month),
+        pesan: `Target jam mengajar ${result.jumlah} guru disimpan.`
+      });
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
   function absoluteUrl(req, path) {
     const forwarded = clean(req.headers && req.headers['x-forwarded-proto']).split(',')[0];
     const protocol = forwarded || (req.socket && req.socket.encrypted ? 'https' : 'http');

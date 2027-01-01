@@ -193,6 +193,8 @@ dashboard dan daftar/detail tenant, pembaruan profil Super Admin, serta perubaha
 paket, menu default (termasuk penerapan lintas schema tenant), legal, branding & kebijakan pendaftaran,
 konfigurasi branding login publik,
 tiket, pengumuman/maintenance, panduan, dan audit lewat PostgreSQL.
+Fitur Login as Tenant juga mencari akun admin aktif pada schema PostgreSQL tenant,
+membuat sesi tenant PostgreSQL, dan mencatat audit platform.
 Pendaftaran mandiri beserta verifikasi OTP kini memakai pengaturan PostgreSQL, gateway WhatsApp
 PostgreSQL, provisioning tenant, dan sesi login otomatis; token OTP serta penghitung anti-spam masih
 disimpan dalam memori proses seperti perilaku sebelumnya.
@@ -238,6 +240,8 @@ Mode `POSTGRES_AUTH_STAGE` masih fail-closed untuk endpoint operasional lain yan
 scheduler tenant berbasis SQLite juga dinonaktifkan pada mode ini agar tidak menulis data lama.
 Pengaturan jadwal/absensi, matriks jadwal, slot tambah/ubah/pindah/duplikat/hapus, desain cetak,
 impor/ekspor/cetak dan tautan publik jadwal kini memakai schema tenant PostgreSQL.
+Pemetaan target jam guru, perhitungan pekan efektif dari kalender, dan penyimpanan target
+per guru juga memakai PostgreSQL.
 Master mata pelajaran mendukung daftar, simpan, hapus dengan pratinjau dampak/cascade lintas tahun
 ajaran, serta template, pratinjau berbasis katalog PostgreSQL, dan commit impor transaksional.
 Check-in dan jurnal guru, alur presensi siswa termasuk token publik, poin otomatis, agenda guru,
@@ -246,9 +250,9 @@ pengaturan dan pengiriman WA rekap Wali Kelas memakai PostgreSQL. Scheduler Post
 ALFA otomatis dan rekap WA Wali Kelas; scheduler WA kelas legacy berbasis SQLite tidak berjalan
 dalam mode ini. Kanal aduan, layanan BK, asesmen, bank soal, analisis, import/export, dan dokumen
 BK/asesmen juga memakai PostgreSQL dengan validasi token publik, identitas, RBAC, dan isolasi tenant.
-Fitur akademik terkait lain yang belum dipindah (mis. kalender akademik, monitor KBM, target jam guru,
-tukar jadwal dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin kelas juga
-belum dialihkan.
+Fitur akademik terkait lain yang belum dipindah (mis. kalender akademik, monitor KBM, tukar jadwal,
+dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin kelas juga belum
+dialihkan.
 Mode ini **bukan cutover dan tidak boleh dipakai untuk deployment pengguna**. Tes `postgres-auth`
 dan `postgres-control-plane` memakai PGlite dengan schema yang sama; tes billing mencakup checkout,
 pelunasan sandbox, serta webhook Kasera bertanda tangan dan deduplikasi. `npm run test:migrate:postgres`

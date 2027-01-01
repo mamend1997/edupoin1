@@ -99,6 +99,7 @@ const POSTGRES_AUTH_STAGE_ALLOWED = new Set([
   '/api/panduan', '/api/legal',
   '/api/pay/callback', '/api/webhook/kasera',
   '/api/super/dashboard', '/api/super/sekolah',
+  '/api/super/sekolah/impersonate',
   '/api/super/sekolah/simpan', '/api/super/sekolah/status',
   '/api/super/sekolah/perpanjang', '/api/super/sekolah/domain',
   '/api/super/sekolah/domain/cek',
@@ -908,6 +909,10 @@ const postgresTenantRoutes = postgresAuthStage
   })
   : null;
 if (postgresAuthStage) {
+  require('./postgres-super-tenant-routes')({
+    post, json, fail, readBody, guardSuper, contextOf,
+    identity: postgresIdentity, postgres, createPostgresTenantSession, ipOf
+  });
   require('./postgres-super-backup-routes')({
     get, post, json, fail, readBody, guardSuper, contextOf,
     controlPlane: postgresControlPlane, tenantData: postgresTenantData,
@@ -4590,7 +4595,7 @@ const server = http.createServer(async (req, res) => {
       || pathname === '/api/super/sekolah'
       || /^\/api\/super\/sekolah\/\d+$/.test(pathname)
       || /^\/api\/super\/sekolah\/\d+\/password-acak$/.test(pathname)
-      || /^\/api\/super\/sekolah\/(simpan|status|lifetime|fitur|password|hapus)$/.test(pathname)
+      || /^\/api\/super\/sekolah\/(simpan|status|lifetime|fitur|password|hapus|impersonate)$/.test(pathname)
       || pathname === '/api/super/sekolah/hapus-permanen'
       || ['/api/super/sekolah/perpanjang', '/api/super/sekolah/domain',
         '/api/super/sekolah/domain/cek'].includes(pathname)

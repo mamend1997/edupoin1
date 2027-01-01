@@ -48,6 +48,14 @@ function setup() {
       async deleteRoom(...args) { calls.push(['deleteRoom', ...args]); return { ok: true }; },
       async importPreview(...args) { calls.push(['importPreview', ...args]); return { ok: true, rows: [] }; },
       async importCommit(...args) { calls.push(['importCommit', ...args]); return { ok: true, masuk: 1 }; },
+      async teacherTargets(...args) {
+        calls.push(['teacherTargets', ...args]);
+        return { ta: 12, bulan: '2027-01', rows: [] };
+      },
+      async saveTeacherTargets(...args) {
+        calls.push(['saveTeacherTargets', ...args]);
+        return { ok: true, jumlah: 1 };
+      },
       async publicSettings() { return { token: '0044.jp.aabb', aktif: true }; },
       async savePublic(...args) { calls.push(['savePublic', ...args]); return { ok: true, token: '0044.jp.aabb', aktif: true }; }
     },
@@ -136,4 +144,26 @@ test('schedule print design validates before saving and persists normalized Post
   assert.equal(savedSettings[0][0], tenant.id);
   assert.equal(savedSettings[0][1], user);
   assert.equal(savedSettings[0][2].jadwal_judul, 'Jadwal Utama');
+});
+
+test('teacher target routes are PostgreSQL tenant routes and read/write through the schedule service', async () => {
+  const { routes, calls, tenant, user } = setup();
+  const read = await routes.get('GET /api/jadwal/guru-target').fn(
+    { query: { ta: '12', bulan: '2027-01' } }, {}, { ta: '12', bulan: '2027-01' }
+  );
+  assert.equal(read.status, 200);
+  assert.equal(read.body.ta, 12);
+  assert.deepEqual(calls[0], ['teacherTargets', tenant.id, '12', '2027-01']);
+
+  const write = await routes.get('POST /api/jadwal/guru-target').fn(
+    { body: { ta: 12, bulan: '2027-01', items: [{ guru_id: 31, target_minggu: 5 }] } }, {}, {}, {}
+  );
+  assert.equal(write.status, 200);
+  assert.equal(write.body.jumlah, 1);
+  assert.equal(write.body.pesan, 'Target jam mengajar 1 guru disimpan.');
+  assert.equal(calls[1][0], 'saveTeacherTargets');
+  assert.equal(calls[1][1], tenant.id);
+  assert.equal(calls[1][2], user);
+  assert.equal(calls[1][4], '127.0.0.1');
+  assert.deepEqual(calls[2], ['teacherTargets', tenant.id, 12, '2027-01']);
 });

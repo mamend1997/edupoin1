@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { createPostgresScheduleData } = require('../postgres-schedule-data.js');
 
-function harness(existingSlots = [], scheduledRows = [], sourceSlot = null, sessions) {
+function harness(existingSlots = [], scheduledRows = [], sourceSlot = null, sessions, targetRows = []) {
   const calls = [];
   let insertedId = 700;
   const postgres = {
@@ -42,6 +42,17 @@ function harness(existingSlots = [], scheduledRows = [], sourceSlot = null, sess
         return { rows: scheduledRows.filter(row => values[1].includes(Number(row.id))) };
       }
       if (sql.includes('FROM absensi_sesi WHERE jadwal_id=ANY')) return { rows: [{ id: 501 }] };
+      if (sql.includes('FROM guru_jam_target')) return { rows: targetRows };
+      if (sql.includes('FROM users WHERE aktif=1 AND id=ANY')) {
+        return { rows: values[0].map(id => ({ id: Number(id) })) };
+      }
+      if (sql.includes('FROM users') && sql.includes('WHERE aktif=1 ORDER BY nama')) {
+        return { rows: [
+          { id: 31, nama: 'Guru A', nip: 'NIP-A', username: 'guru-a', jabatan: 'Guru', role: 'guru' },
+          { id: 32, nama: 'Guru B', nip: '', username: 'guru-b', jabatan: '', role: 'guru' }
+        ] };
+      }
+      if (sql.includes('FROM kalender_akademik')) return { rows: [{ tanggal: '2027-01-11' }] };
       if (sql.includes('FROM jadwal_ruang WHERE id=$1 FOR UPDATE')) {
         return { rows: [{ id: Number(values[0]), nama: 'Lab PG', aktif: 1 }] };
       }
@@ -57,14 +68,23 @@ function harness(existingSlots = [], scheduledRows = [], sourceSlot = null, sess
     }
   };
   const tenantData = {
-    async resolveYear() { return { selected: { id: 12 } }; },
+    async resolveYear() { return { selected: { id: 12, tanggal_mulai: '2026-07-01' } }; },
     async scheduleSettings() {
       return { config: {
         hari: [1], sesi: sessions || [{ idx: 1, no: 1, label: 'Jam ke-1', mulai: '07:00', selesai: '07:45' }],
         sesiHari: {}, maxMapelJam: 2, maxGuruJam: 8
       } };
     },
-    async scheduleMatrix() { return { ta: 12, rows: [] }; }
+    async scheduleMatrix() {
+      return {
+        ta: 12,
+        rows: [
+          { guru_id: 31, mapel_nama: 'Matematika' },
+          { guru_id: 31, mapel_nama: 'Matematika' }
+        ]
+      };
+    },
+    async settings() { return { target_jam_aktif: '1', target_jam_minggu: '40' }; }
   };
   const audits = [];
   const dbm = {
@@ -72,7 +92,9 @@ function harness(existingSlots = [], scheduledRows = [], sourceSlot = null, sess
     jamMenit(value) {
       const match = /^(\d{2}):(\d{2})$/.exec(value);
       return match ? Number(match[1]) * 60 + Number(match[2]) : null;
-    }
+    },
+    roleLabelOf: user => user.role,
+    userRoleList: user => [user.role]
   };
   const service = createPostgresScheduleData(postgres, {
     async recordTenantAudit(...args) { audits.push(args); }
@@ -183,4 +205,45 @@ test('room create validates and persists through the PostgreSQL adapter', async 
   assert.deepEqual(result, { ok: true, id: 880 });
   assert.ok(calls.some(call => call[1] && call[1].includes('INSERT INTO jadwal_ruang')));
   assert.equal(audits[0][2], 'TAMBAH');
+});
+
+test('teacher targets use PostgreSQL schedule, target, and effective calendar data', async () => {
+  const { service } = harness([], [], null, undefined, [{
+    guru_id: 31, target_minggu: 3, target_bulan: 12, catatan: 'Target'
+  }]);
+  const result = await service.teacherTargets(44, 12, '2027-01');
+  assert.equal(result.ta, 12);
+  assert.equal(result.ringkas.hari_efektif, 3);
+  assert.equal(result.ringkas.pekan_efektif, 3);
+  assert.equal(result.efektif.libur, 1);
+  assert.equal(result.ringkas.total_jam, 2);
+  assert.deepEqual(result.rows[0].mapel, ['Matematika']);
+  assert.equal(result.rows[0].jam_bulan, 6);
+  assert.equal(result.rows[0].status, 'kurang');
+  assert.equal(result.guru[0].username, 'guru-a');
+  assert.deepEqual(result.guru[0].roles, ['guru']);
+  assert.equal(result.guru[0].label, 'guru · Guru');
+  assert.deepEqual(result.bulan_list.slice(0, 2), ['2026-07', '2026-08']);
+});
+
+test('teacher target saves validate all rows before a transactional PostgreSQL upsert', async () => {
+  const { service, calls, audits } = harness();
+  await assert.rejects(
+    service.saveTeacherTargets(44, { id: 7, nama: 'Admin' }, {
+      items: [{ guru_id: 31, target_minggu: 81 }]
+    }),
+    error => error.statusCode === 400 && /0 dan 80/.test(error.message)
+  );
+  assert.equal(calls.some(call => call[1] && call[1].includes('INSERT INTO guru_jam_target')), false);
+
+  const result = await service.saveTeacherTargets(44, { id: 7, nama: 'Admin' }, {
+    items: [{ guru_id: 31, target_minggu: 22, target_bulan: 90, catatan: '  target  ' }]
+  }, '127.0.0.1');
+  assert.deepEqual(result, { ok: true, jumlah: 1 });
+  assert.ok(calls.some(call => call[0] === 'transaction'));
+  const upsert = calls.find(call => call[1] && call[1].includes('INSERT INTO guru_jam_target'));
+  assert.ok(upsert);
+  assert.deepEqual(upsert[2].slice(0, 6), [31, 22, 90, 'target', 7, 'Admin']);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0][2], 'UBAH');
 });
