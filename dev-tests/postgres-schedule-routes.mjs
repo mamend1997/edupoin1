@@ -12,6 +12,7 @@ function setup() {
   const user = { id: 7, nama: 'Admin PG', role: 'admin' };
   const savedSettings = [];
   const tenantSettings = { sekolah_nama: 'Sekolah PG' };
+  let canAccess = true;
   const api = {
     get: add('GET'), post: add('POST'), del: add('DELETE'),
     json: (_res, status, body) => ({ status, body }),
@@ -22,7 +23,7 @@ function setup() {
     controlPlane: {
       async settings() { return {}; },
       async tenantFeatureAllowed() { return true; },
-      async tenantCan() { return true; }
+      async tenantCan() { return canAccess; }
     },
     tenantData: {
       async resolveYear() { return { selected: { id: 12, nama: '2026/2027' } }; },
@@ -59,6 +60,12 @@ function setup() {
       async publicSettings() { return { token: '0044.jp.aabb', aktif: true }; },
       async savePublic(...args) { calls.push(['savePublic', ...args]); return { ok: true, token: '0044.jp.aabb', aktif: true }; }
     },
+    calendarData: {
+      async list(...args) { calls.push(['calendarList', ...args]); return { ta: 12, rows: [] }; },
+      async save(...args) { calls.push(['calendarSave', ...args]); return { ok: true, jumlah: 1 }; },
+      async remove(...args) { calls.push(['calendarRemove', ...args]); return { ok: true, jumlah: 1 }; },
+      async saveSettings(...args) { calls.push(['calendarSettings', ...args]); return { ok: true }; }
+    },
     dbm: { userRoleList: () => ['admin'], HARI_LABEL: ['Minggu', 'Senin'] },
     lib: { xlsxBuffer: () => Buffer.from('xlsx'), esc: value => String(value) },
     identity: { async recordTenantAudit() {} },
@@ -66,7 +73,7 @@ function setup() {
     today: () => '2027-01-03'
   };
   mountScheduleRoutes(api);
-  return { routes, calls, api, tenant, user, savedSettings };
+  return { routes, calls, api, tenant, user, savedSettings, setCanAccess: value => { canAccess = value; } };
 }
 
 test('schedule routes are explicitly PostgreSQL tenant routes and dispatch writes through the PG service', async () => {
@@ -96,6 +103,37 @@ test('schedule routes are explicitly PostgreSQL tenant routes and dispatch write
   assert.equal(duplicated.status, 200);
   assert.equal(calls[2][0], 'duplicateSlot');
   assert.deepEqual(calls[2][3], { id: 91, hari: 1, sesi: 3 });
+});
+
+test('calendar routes use PostgreSQL services and enforce feature permissions', async () => {
+  const { routes, calls, setCanAccess } = setup();
+  for (const path of [
+    'GET /api/kalender-akademik',
+    'POST /api/kalender-akademik/save',
+    'POST /api/kalender-akademik/delete',
+    'POST /api/kalender-akademik/pengaturan'
+  ]) {
+    assert.equal(routes.get(path).options?.postgresTenant, true);
+  }
+  const list = await routes.get('GET /api/kalender-akademik').fn(
+    {}, {}, { ta: '12', dari: '2027-01-01' }, {}
+  );
+  assert.equal(list.status, 200);
+  assert.equal(calls.find(call => call[0] === 'calendarList')[1], 44);
+
+  const saved = await routes.get('POST /api/kalender-akademik/save').fn(
+    { body: { ta: 12, tanggal: '2027-01-04' } }, {}, {}, {}
+  );
+  assert.equal(saved.status, 200);
+  assert.equal(calls.find(call => call[0] === 'calendarSave')[1], 44);
+
+  setCanAccess(false);
+  const forbidden = await routes.get('POST /api/kalender-akademik/delete').fn(
+    { context: { scope: 'tenant', tenant: { id: 44, status: 'aktif', lifetime: 1 }, user: { id: 7 } } },
+    {}, {}, {}
+  );
+  assert.equal(forbidden, undefined);
+  assert.equal(calls.some(call => call[0] === 'calendarRemove'), false);
 });
 
 test('write routes reject missing authorization and public exports require a valid prefixed tenant token', async () => {

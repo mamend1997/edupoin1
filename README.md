@@ -251,13 +251,16 @@ pengaturan dan pengiriman WA rekap Wali Kelas memakai PostgreSQL. Scheduler Post
 ALFA otomatis dan rekap WA Wali Kelas; scheduler WA kelas legacy berbasis SQLite tidak berjalan
 dalam mode ini. Kanal aduan, layanan BK, asesmen, bank soal, analisis, import/export, dan dokumen
 BK/asesmen juga memakai PostgreSQL dengan validasi token publik, identitas, RBAC, dan isolasi tenant.
-Fitur akademik terkait lain yang belum dipindah (mis. kalender akademik, monitor KBM, tukar jadwal,
-dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin kelas juga belum
-dialihkan.
+Kalender Akademik sudah mendukung daftar, simpan massal per rentang/hari, hapus satu/rentang, dan
+pengaturan semester/warna/pengawas pada PostgreSQL. Cetak, ekspor Excel, dan ekspor Word kalender
+belum dialihkan dan tetap fail-closed. Fitur akademik terkait lain yang belum dipindah (mis. monitor
+KBM, tukar jadwal, dan guru pengganti) tetap fail-closed; AI timetable dan proses kenaikan/salin
+kelas juga belum dialihkan.
 Mode ini **bukan cutover dan tidak boleh dipakai untuk deployment pengguna**. Tes `postgres-auth`
 dan `postgres-control-plane` memakai PGlite dengan schema yang sama; tes billing mencakup checkout,
 pelunasan sandbox, serta webhook Kasera bertanda tangan dan deduplikasi. `npm run test:migrate:postgres`
-mencakup tes CRUD tenant, jadwal, absensi, rekap, BK/asesmen, dan backup/restore PostgreSQL.
+mencakup tes CRUD tenant, jadwal, kalender akademik, absensi, rekap, BK/asesmen, dan backup/restore
+PostgreSQL.
 Tes PGlite belum menggantikan validasi baca/tulis terhadap data impor Dokploy. Probe read-only
 terakhir ke database Dokploy gagal dengan `ENOTFOUND`; koneksi target harus berhasil sebelum cutover.
 

@@ -4271,10 +4271,13 @@ if (postgresAuthStage) {
   const postgresScheduleData = require('./postgres-schedule-data').createPostgresScheduleData(
     postgres, postgresIdentity, dbm, postgresTenantData, { now: dbm.now }
   );
+  const postgresCalendarData = require('./postgres-calendar-data').createPostgresCalendarData(
+    postgres, postgresIdentity, postgresTenantData, dbm, { now: dbm.now }
+  );
   require('./postgres-schedule-routes')({
     get, post, del, json, fail, readBody, contextOf,
     controlPlane: postgresControlPlane, tenantData: postgresTenantData,
-    scheduleData: postgresScheduleData, dbm, lib,
+    scheduleData: postgresScheduleData, calendarData: postgresCalendarData, dbm, lib,
     ipOf, today: lib.todayISO, appBaseUrl, sendFile, postgres
   });
 

@@ -3,10 +3,13 @@
 module.exports = function mountPostgresScheduleRoutes(api) {
   const {
     get, post, del, json, fail, readBody, contextOf, controlPlane, tenantData,
-    scheduleData, dbm, lib, ipOf, today
+    scheduleData, calendarData, dbm, lib, ipOf, today
   } = api;
   if (!scheduleData || typeof scheduleData.saveSlot !== 'function') {
     throw new TypeError('Service rute jadwal PostgreSQL belum dipasang.');
+  }
+  if (!calendarData || typeof calendarData.list !== 'function') {
+    throw new TypeError('Service kalender akademik PostgreSQL belum dipasang.');
   }
   const routeOptions = { postgresTenant: true };
   const bool = value => value === true || value === 1 || value === '1' || value === 'true';
@@ -113,6 +116,49 @@ module.exports = function mountPostgresScheduleRoutes(api) {
     });
     res.end(buffer);
   }
+
+  get('/api/kalender-akademik', async (req, res, query) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'view' }]);
+    if (!context) return;
+    try {
+      return json(res, 200, {
+        ok: true, ...await calendarData.list(context.tenant.id, query.ta, query)
+      });
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  post('/api/kalender-akademik/save', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'write' }]);
+    if (!context) return;
+    try {
+      const body = await readBody(req);
+      return json(res, 200, await calendarData.save(
+        context.tenant.id, context.user, body, ipOf(req)
+      ));
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  post('/api/kalender-akademik/delete', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'delete' }]);
+    if (!context) return;
+    try {
+      const body = await readBody(req);
+      return json(res, 200, await calendarData.remove(
+        context.tenant.id, context.user, body, ipOf(req)
+      ));
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
+
+  post('/api/kalender-akademik/pengaturan', async (req, res) => {
+    const context = await authorized(req, res, [{ feature: 'kalender_akademik', action: 'write' }]);
+    if (!context) return;
+    try {
+      const body = await readBody(req);
+      return json(res, 200, await calendarData.saveSettings(
+        context.tenant.id, context.user, body, ipOf(req)
+      ));
+    } catch (error) { return err(res, error); }
+  }, routeOptions);
 
   function matrixMode(value) {
     return ['kelas', 'vertikal', 'guru', 'semua'].includes(String(value)) ? String(value) : 'kelas';
